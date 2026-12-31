@@ -2000,3 +2000,2006 @@ impl ToolExecutor {
                                     )
                             })
                 });
+            let budget = match tool {
+                "open_url" if is_new_google_doc => 2800,
+                "open_url" if is_youtube_results => 2200,
+                "open_app" => 3200,
+                "open_url" | "open_path" if cv_already_settled => 350,
+                "open_url" | "open_path" => 1100,
+                "click" | "select" if is_yt_sort_tab => 700,
+                "wait" if wait_until_change || cv_already_settled => 0,
+                "wait" => refresh_budget.min(600),
+                _ => 0,
+            };
+            let mut tried_restore_existing = false;
+            while started.elapsed() < Duration::from_millis(budget) {
+                let Some(now) = fresh.as_ref() else {
+                    break;
+                };
+                let still_self = matches!(tool, "open_url" | "open_app" | "open_path")
+                    && now.window.process_name.eq_ignore_ascii_case("anya.exe");
+                let app_ready = if let Some(ref q) = launched_app_q {
+                    let q_key = match q.as_str() {
+                        "calc" => "calculator",
+                        "wt" | "terminal" => "terminal",
+                        "vscode" | "vs code" => "visual studio code",
+                        other => other,
+                    };
+                    now.window.title.to_ascii_lowercase().contains(q_key)
+                        || now.window.process_name.to_ascii_lowercase().contains(q_key)
+                } else {
+                    true
+                };
+                // If an already-open minimized app (e.g. Notepad) didn't jump to foreground on launch,
+                // automatically restore & focus its window instead of wasting 3 LLM turns!
+                if !app_ready
+                    && !tried_restore_existing
+                    && started.elapsed() >= Duration::from_millis(450)
+                {
+                    if let Some(ref q) = launched_app_q {
+                        let q_key = match q.as_str() {
+                            "calc" => "calculator",
+                            other => other,
+                        };
+                        if let Ok(wins) = self.uia.list_windows().await {
+                            if let Some(found) = wins.into_iter().find(|w| {
+                                w.title.to_ascii_lowercase().contains(q_key)
+                                    || w.process_name
+                                        .to_ascii_lowercase()
+                                        .contains(q_key)
+                            }) {
+                                tried_restore_existing = true;
+                                if found.is_minimized {
+                                    let _ = manage_window_hwnd(
+                                        found.hwnd,
+                                        WindowAction::Restore,
+                                    );
+                                }
+                                let _ =
+                                    manage_window_hwnd(found.hwnd, WindowAction::Focus);
+                            }
+                        }
+                    }
+                }
+                let doc_still_loading = is_new_google_doc
+                    && !now.nodes.iter().any(|n| {
+                        n.role == "doc"
+                            && n.value.as_deref().is_some_and(|v| {
+                                v.contains("docs.google.com/document/d/")
+                                    || v.contains("docs.google.com/spreadsheets/d/")
+                                    || v.contains("docs.google.com/presentation/d/")
+                            })
+                    });
+                let yt_results_loading = (is_youtube_results || is_youtube_search(now))
+                    && first_video(now).is_none();
+                let pending = if still_self
+                    || doc_still_loading
+                    || yt_results_loading
+                    || !app_ready
+                {
+                    true
+                } else if let Some(prev) = last_snap {
+                    match tool {
+                        "wait" => now.diff_from(prev).is_none(),
+                        "open_url" | "open_app" | "open_path" => {
+                            now.diff_from(prev).is_none() || channel_loading(now)
+                        }
+                        "click" | "select" => {
+                            let target = prev
+                                .find_node(args["id"].as_str(), args["name"].as_str());
+                            target.is_some_and(|n| {
+                                n.role == "tab"
+                                    && matches!(
+                                        n.name.as_str(),
+                                        "Oldest" | "Latest" | "Popular"
+                                    )
+                            }) && is_channel(prev)
+                                && first_video(prev) == first_video(now)
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !pending {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(65)).await;
+                fresh = self.uia.snapshot_foreground(90).await.ok();
+            }
+            fresh
+        } else {
+            None
+        };
+
+        Ok(ExecutedAction {
+            tool: tool.to_string(),
+            summary,
+            output,
+            duration_ms: started.elapsed().as_millis() as u64,
+            new_snapshot,
+            attached_image,
+            aborted_by_user,
+        })
+    }
+
+    pub fn focus_hwnd(&self, hwnd: isize) -> Result<()> {
+        focus_window_by_hwnd(hwnd)
+    }
+
+    /// Searches all open desktop browser windows (Dia/Arc/Chrome/Edge/Brave/Firefox) for an
+    /// already-open tab matching `query`, known site aliases, or remembered `MemoryStore` tab titles.
+    /// Direct tab-title & active-window-title matches ALWAYS take priority over memory-recalled aliases.
+    /// If found, focuses/restores that browser window and activates that exact tab via UIA
+    /// (`SelectionItemPattern::Select` / `InvokePattern::Invoke`) without opening a duplicate tab!
+    async fn try_activate_existing_tab(
+        &self,
+        query: &str,
+        url_hint: Option<&str>,
+    ) -> Option<(WindowInfo, BrowserTab)> {
+        let (direct_candidates, memory_candidates) =
+            self.build_tab_search_candidates(query, url_hint);
+        if direct_candidates.is_empty() && memory_candidates.is_empty() {
+            return None;
+        }
+        let mut wins = self.uia.list_windows().await.ok()?;
+        wins.retain(|w| platen::index::is_browser_process(&w.process_name));
+        // Check foreground browser window first
+        wins.sort_by_key(|w| !w.is_foreground);
+
+        let mut all_tabs: Vec<(WindowInfo, BrowserTab)> = Vec::new();
+        let mut fallback_title_win: Option<(usize, WindowInfo)> = None;
+        for win in wins {
+            // Also check the browser's live window title directly so even if an occluded/minimized
+            // WinUI browser returns 0 tabs from `list_browser_tabs`, an active matching tab STILL matches!
+            let wscore =
+                platen::index::score_browser_tab_match(&win.title, &direct_candidates);
+            if wscore > 0
+                && fallback_title_win
+                    .as_ref()
+                    .is_none_or(|(bs, _)| wscore > *bs)
+            {
+                fallback_title_win = Some((wscore, win.clone()));
+            }
+            if let Ok(tabs) = self.uia.list_browser_tabs(win.hwnd).await {
+                for tab in tabs {
+                    all_tabs.push((win.clone(), tab));
+                }
+            }
+        }
+
+        // Pass 1: Direct match against live tab titles (or the active tab's browser window title,
+        // e.g. Dia tab "(39) lofi music" whose window title is "Main: (39) lofi music - YouTube").
+        let mut best: Option<(usize, WindowInfo, BrowserTab)> = None;
+        for (win, tab) in &all_tabs {
+            let mut score =
+                platen::index::score_browser_tab_match(&tab.title, &direct_candidates);
+            if score == 0 && tab.is_selected {
+                let win_score = platen::index::score_browser_tab_match(
+                    &win.title,
+                    &direct_candidates,
+                );
+                if win_score > 0 {
+                    score = win_score.min(72);
+                }
+            }
+            if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+                best = Some((score, win.clone(), tab.clone()));
+            }
+        }
+
+        // Pass 2: Memory-recalled tab titles (e.g. "youtube" -> "(39) lofi music" from recent-tabs.json)
+        if best.is_none() && !memory_candidates.is_empty() {
+            for (win, tab) in &all_tabs {
+                let score = platen::index::score_browser_tab_match(
+                    &tab.title,
+                    &memory_candidates,
+                );
+                if score > 0 && best.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+                    best = Some((score, win.clone(), tab.clone()));
+                }
+            }
+        }
+
+        // Pass 3: Fallback to browser window whose live title already matches (e.g. occluded Dia window)
+        if best.is_none() {
+            if let Some((wscore, win)) = fallback_title_win {
+                let tab = BrowserTab {
+                    title: win.title.clone(),
+                    is_selected: true,
+                    hwnd: win.hwnd,
+                    process_name: win.process_name.clone(),
+                };
+                best = Some((wscore, win, tab));
+            }
+        }
+
+        let (_, win, tab) = best?;
+        let was_minimized = win.is_minimized;
+        let _ = manage_window_hwnd(win.hwnd, WindowAction::Focus);
+        if was_minimized {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        if !tab.is_selected {
+            let _ = self
+                .uia
+                .activate_browser_tab(win.hwnd, vec![tab.title.clone()])
+                .await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        // Read the POST-switch window title so recent-tabs.json ALWAYS pairs `tab.title` with
+        // its own live window title (e.g. "(39) lofi music" <-> "Main: (39) lofi music - YouTube")
+        // and NEVER pollutes it with the previous tab's title!
+        let fresh_win_title = self
+            .uia
+            .list_windows()
+            .await
+            .ok()
+            .and_then(|ws| ws.into_iter().find(|w| w.hwnd == win.hwnd))
+            .map(|w| w.title)
+            .filter(|t| t != &win.title || tab.is_selected)
+            .unwrap_or_else(|| tab.title.clone());
+        self.memory.record_visit(
+            url_hint,
+            &tab.title,
+            &fresh_win_title,
+            &win.process_name,
+        );
+        Some((win, tab))
+    }
+
+    fn build_tab_search_candidates(
+        &self,
+        query: &str,
+        url_hint: Option<&str>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut direct: Vec<String> = Vec::new();
+        let mut memory: Vec<String> = Vec::new();
+        let push_unique = |list: &mut Vec<String>, s: &str| {
+            let t = s.trim();
+            if t.len() >= 2 && !list.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                list.push(t.to_string());
+            }
+        };
+
+        let q_low = query.trim().to_ascii_lowercase();
+        push_unique(&mut direct, &q_low);
+        for alias in site_tab_title_aliases(&q_low) {
+            push_unique(&mut direct, alias);
+        }
+        for remembered in self.memory.lookup_recent_tab_titles(&q_low) {
+            if !direct.iter().any(|d| d.eq_ignore_ascii_case(&remembered)) {
+                push_unique(&mut memory, &remembered);
+            }
+        }
+        if let Some(url) = url_hint {
+            if let Some(site_key) = site_key_from_url(url) {
+                push_unique(&mut direct, &site_key);
+                for alias in site_tab_title_aliases(&site_key) {
+                    push_unique(&mut direct, alias);
+                }
+                for remembered in self.memory.lookup_recent_tab_titles(&site_key) {
+                    if !direct.iter().any(|d| d.eq_ignore_ascii_case(&remembered)) {
+                        push_unique(&mut memory, &remembered);
+                    }
+                }
+            }
+            for remembered in self.memory.lookup_recent_tab_titles(url) {
+                if !direct.iter().any(|d| d.eq_ignore_ascii_case(&remembered)) {
+                    push_unique(&mut memory, &remembered);
+                }
+            }
+        }
+        (direct, memory)
+    }
+}
+
+fn short_label(s: &str, max_chars: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= max_chars {
+        t.to_string()
+    } else {
+        format!(
+            "{}…",
+            t.chars()
+                .take(max_chars.saturating_sub(1))
+                .collect::<String>()
+        )
+    }
+}
+
+fn is_channel(snap: &UiSnapshot) -> bool {
+    snap.nodes.iter().any(|n| {
+        n.role == "doc"
+            && n.value.as_deref().is_some_and(|url| {
+                url.starts_with("https://www.youtube.com/@") && url.contains("/videos")
+            })
+    })
+}
+
+fn is_youtube_search(snap: &UiSnapshot) -> bool {
+    snap.nodes.iter().any(|n| {
+        n.role == "doc"
+            && n.value
+                .as_deref()
+                .is_some_and(|url| url.contains("youtube.com/results?"))
+    })
+}
+
+fn first_video(snap: &UiSnapshot) -> Option<&str> {
+    snap.nodes
+        .iter()
+        .find(|n| {
+            n.role == "link"
+                && n.value
+                    .as_deref()
+                    .is_some_and(|v| v.starts_with("https://www.youtube.com/watch?"))
+        })
+        .map(|n| n.name.as_str())
+}
+
+fn channel_loading(snap: &UiSnapshot) -> bool {
+    is_channel(snap) && first_video(snap).is_none()
+}
+
+fn is_reuse_window_app(app_low: &str) -> bool {
+    [
+        "blender", "spotify", "discord", "slack", "obsidian", "notion", "figma", "dia",
+        "chrome", "edge", "msedge", "firefox", "brave", "arc", "teams", "steam", "obs",
+    ]
+    .iter()
+    .any(|k| app_low == *k)
+}
+
+fn is_slow_launch_app(app_low: &str) -> bool {
+    [
+        "blender",
+        "capcut",
+        "gimp",
+        "krita",
+        "photoshop",
+        "obs",
+        "unity",
+        "unreal",
+    ]
+    .iter()
+    .any(|k| app_low.contains(k))
+}
+
+fn requires_review(tool: &str, args: &Value, snapshot: Option<&UiSnapshot>) -> bool {
+    let named = |key: &str| args.get(key).and_then(Value::as_str).unwrap_or_default();
+    if tool == "hotkey" {
+        let keys = named("keys").to_ascii_lowercase().replace(' ', "");
+        return matches!(
+            keys.as_str(),
+            "shift+delete"
+                | "shift+del"
+                | "ctrl+enter"
+                | "control+enter"
+                | "cmd+enter"
+                | "command+enter"
+                | "cmd+return"
+        );
+    }
+    if !matches!(tool, "click" | "select" | "toggle") {
+        return false;
+    }
+    let consequential = |label: &str| {
+        let label = label.trim().to_lowercase();
+        [
+            "send",
+            "send now",
+            "send message",
+            "send email",
+            "purchase",
+            "buy now",
+            "place order",
+            "confirm purchase",
+            "delete permanently",
+            "permanently delete",
+            "empty trash",
+            "empty recycle bin",
+        ]
+        .iter()
+        .any(|word| label == *word || label.starts_with(&format!("{word} ")))
+    };
+    if consequential(named("name")) {
+        return true;
+    }
+    if let Some(values) = args.get("one_of").and_then(Value::as_array) {
+        if values.iter().filter_map(Value::as_str).any(consequential) {
+            return true;
+        }
+    }
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    let id = named("id");
+    if !id.is_empty() {
+        return snapshot
+            .nodes
+            .iter()
+            .any(|node| node.id == id && consequential(&node.name));
+    }
+    let (Some(x), Some(y)) = (
+        args.get("x").and_then(Value::as_i64),
+        args.get("y").and_then(Value::as_i64),
+    ) else {
+        return false;
+    };
+    snapshot
+        .nodes
+        .iter()
+        .filter(|node| node.is_interactive())
+        .any(|node| {
+            let r = node.rect;
+            consequential(&node.name)
+                && x >= i64::from(r.left)
+                && x < i64::from(r.right)
+                && y >= i64::from(r.top)
+                && y < i64::from(r.bottom)
+        })
+}
+
+fn is_self_target_query(q: &str) -> bool {
+    let compact: String = q
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    matches!(compact.as_str(), "anya" | "anyaexe" | "anyaapp")
+}
+
+/// Returns a site-matching query when `open_url` targets a root app/site homepage that should
+/// switch to an already-open tab instead of spawning a duplicate tab (unless `new_tab: true`).
+fn reusable_tab_query_for_url(url: &str, args: &Value) -> Option<String> {
+    if args.get("new_tab").and_then(|v| v.as_bool()) == Some(true) {
+        return None;
+    }
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    // Never reuse a tab for explicit "create new" domains, search queries, or specific deep pages
+    if lower.contains('?')
+        || lower.contains("docs.new")
+        || lower.contains("sheets.new")
+        || lower.contains("slides.new")
+        || lower.contains("forms.new")
+        || lower.contains("meet.new")
+        || lower.contains("cal.new")
+        || lower.contains("repo.new")
+    {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, r)| r);
+    let path = after_scheme
+        .split_once('/')
+        .map_or("", |(_, p)| p.trim_matches('/'));
+    // Allow root homepages ("", "/", "/feed", "/home") to reuse existing tabs; let deep URLs open directly
+    if !path.is_empty()
+        && !matches!(path.to_ascii_lowercase().as_str(), "home" | "feed" | "app")
+    {
+        return None;
+    }
+    site_key_from_url(trimmed)
+}
+
+fn site_key_from_url(url: &str) -> Option<String> {
+    let after_scheme = url.trim().split_once("://").map_or(url.trim(), |(_, r)| r);
+    let host = after_scheme
+        .split(['/', '?', '#'])
+        .next()?
+        .rsplit('@')
+        .next()?
+        .split(':')
+        .next()?
+        .trim()
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    if host.is_empty() || !host.contains('.') {
+        return None;
+    }
+    match host.as_str() {
+        "web.whatsapp.com" | "whatsapp.com" => Some("whatsapp".into()),
+        "mail.google.com" => Some("gmail".into()),
+        "docs.google.com" => Some("google docs".into()),
+        "sheets.google.com" => Some("google sheets".into()),
+        "slides.google.com" => Some("google slides".into()),
+        "drive.google.com" => Some("google drive".into()),
+        "calendar.google.com" => Some("google calendar".into()),
+        "gemini.google.com" => Some("gemini".into()),
+        "youtube.com" | "m.youtube.com" => Some("youtube".into()),
+        "x.com" | "twitter.com" => Some("twitter".into()),
+        "github.com" => Some("github".into()),
+        "excalidraw.com" => Some("excalidraw".into()),
+        "linkedin.com" => Some("linkedin".into()),
+        "chess.com" => Some("chess".into()),
+        "krillion.io" => Some("krillion".into()),
+        "chatgpt.com" => Some("chatgpt".into()),
+        "claude.ai" => Some("claude".into()),
+        "figma.com" => Some("figma".into()),
+        "notion.so" => Some("notion".into()),
+        "reddit.com" => Some("reddit".into()),
+        "netflix.com" => Some("netflix".into()),
+        "twitch.tv" => Some("twitch".into()),
+        "instagram.com" => Some("instagram".into()),
+        "perplexity.ai" => Some("perplexity".into()),
+        other => {
+            let label = other.split('.').next()?.trim();
+            (label.len() >= 3 && label != "web" && label != "app")
+                .then(|| label.to_string())
+        }
+    }
+}
+
+fn site_tab_title_aliases(key: &str) -> &'static [&'static str] {
+    match key {
+        "whatsapp" | "whats app" => &["whatsapp"],
+        "youtube" | "you tube" | "yt" => &["youtube"],
+        "gmail" | "google mail" => &["gmail", "inbox"],
+        "x" | "twitter" => &["/ x", "twitter"],
+        "github" | "git hub" => &["github"],
+        "excalidraw" => &["excalidraw"],
+        "linkedin" | "linked in" => &["linkedin"],
+        "chess" | "chess.com" => &["chess"],
+        "krillion" | "krillian" => &["krillion"],
+        "chatgpt" | "chat gpt" => &["chatgpt"],
+        "claude" => &["claude"],
+        "gemini" => &["gemini"],
+        "google docs" | "docs" => &["google docs"],
+        "google drive" | "drive" => &["google drive"],
+        "google calendar" | "calendar" => &["google calendar"],
+        _ => &[],
+    }
+}
+
+fn is_web_browser_process(process_name: &str) -> bool {
+    let p = process_name.to_ascii_lowercase();
+    [
+        "dia", "chrome", "msedge", "arc", "brave", "firefox", "opera", "vivaldi", "zen",
+    ]
+    .iter()
+    .any(|k| p.contains(k))
+}
+
+fn is_chromium_or_browser(process_name: &str) -> bool {
+    let p = process_name.to_ascii_lowercase();
+    [
+        "chrome", "msedge", "dia", "arc", "brave", "firefox", "opera", "vivaldi",
+        "electron", "t3 code", "code.exe", "discord", "spotify", "slack", "notion",
+        "obsidian", "figma",
+    ]
+    .iter()
+    .any(|k| p.contains(k))
+}
+
+fn is_3d_viewport_app(snap: &UiSnapshot) -> bool {
+    let proc = snap.window.process_name.to_ascii_lowercase();
+    let title = snap.window.title.to_ascii_lowercase();
+    [
+        "blender",
+        "maya",
+        "houdini",
+        "cinema",
+        "unity",
+        "unreal",
+        "godot",
+        "fusion",
+        "solidworks",
+        "freecad",
+        "zbrush",
+        "nomad",
+        "3dsmax",
+    ]
+    .iter()
+    .any(|k| proc.contains(k) || title.contains(k))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedDragRequest {
+    fx: i32,
+    fy: i32,
+    tx: i32,
+    ty: i32,
+    button: MouseButton,
+    modifiers: Option<String>,
+    hold_ms: Option<u64>,
+    step_ms: Option<u64>,
+    steps: Option<i32>,
+    relative: bool,
+    is_3d: bool,
+}
+
+fn parse_drag_request(
+    args: &Value,
+    last_snap: Option<&UiSnapshot>,
+) -> Result<ParsedDragRequest> {
+    let is_3d = last_snap.is_some_and(is_3d_viewport_app);
+    let explicit_from = args
+        .get("from_x")
+        .or_else(|| args.get("start_x"))
+        .or_else(|| args.get("x"))
+        .and_then(|v| v.as_i64())
+        .zip(
+            args.get("from_y")
+                .or_else(|| args.get("start_y"))
+                .or_else(|| args.get("y"))
+                .and_then(|v| v.as_i64()),
+        );
+    let (fx, fy) = if let Some((x, y)) = explicit_from {
+        (x as i32, y as i32)
+    } else if let Some(pt) = last_snap.and_then(viewport_hover_point) {
+        pt
+    } else if let Some(snap) = last_snap {
+        snap.window.rect.center()
+    } else if let Some((_, l, t, r, b)) = foreground_window_rect() {
+        ((l + r) / 2, (t + b) / 2)
+    } else {
+        return Err(anyhow!("drag requires from_x/from_y or an active window"));
+    };
+
+    let explicit_to = args
+        .get("to_x")
+        .or_else(|| args.get("end_x"))
+        .and_then(|v| v.as_i64())
+        .zip(
+            args.get("to_y")
+                .or_else(|| args.get("end_y"))
+                .and_then(|v| v.as_i64()),
+        );
+    let has_dx_dy = args.get("dx").is_some() || args.get("dy").is_some();
+    let (tx, ty) = if let Some((x, y)) = explicit_to {
+        (x as i32, y as i32)
+    } else if has_dx_dy {
+        let dx = args.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let dy = args.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        (fx + dx, fy + dy)
+    } else {
+        return Err(anyhow!("drag requires to_x/to_y or dx/dy"));
+    };
+
+    let explicit_button = args
+        .get("button")
+        .or_else(|| args.get("mouse_button"))
+        .and_then(|v| v.as_str())
+        .map(MouseButton::from_str_loose);
+    let button = explicit_button.unwrap_or_else(|| {
+        if is_3d && explicit_from.is_none() && has_dx_dy {
+            MouseButton::Middle
+        } else {
+            MouseButton::Left
+        }
+    });
+
+    let modifiers = args
+        .get("modifiers")
+        .or_else(|| args.get("modifier"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let relative = args
+        .get("relative")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            button == MouseButton::Middle || (is_3d && modifiers.is_some())
+        });
+
+    let hold_ms = args.get("hold_ms").and_then(|v| v.as_u64()).or(if is_3d {
+        Some(36)
+    } else {
+        None
+    });
+    let steps = args.get("steps").and_then(|v| v.as_i64()).map(|v| v as i32);
+    let step_ms = if let Some(dur) = args.get("duration_ms").and_then(|v| v.as_u64()) {
+        let s = steps.unwrap_or(28).max(4) as u64;
+        Some((dur / s).clamp(2, 50))
+    } else if is_3d {
+        Some(8)
+    } else {
+        None
+    };
+
+    Ok(ParsedDragRequest {
+        fx,
+        fy,
+        tx,
+        ty,
+        button,
+        modifiers,
+        hold_ms,
+        step_ms,
+        steps,
+        relative,
+        is_3d,
+    })
+}
+
+/// For hover-routed creative / 3D apps (Blender GHOST 3D viewport, Krita, Figma, Excalidraw),
+/// return the main viewport center so keyboard shortcuts route reliably into the canvas
+/// even when the user's physical cursor is on another monitor or near the Floating HUD.
+fn viewport_hover_point(snap: &UiSnapshot) -> Option<(i32, i32)> {
+    let r = snap.window.rect;
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w < 120 || h < 120 {
+        return None;
+    }
+    let proc = snap.window.process_name.to_ascii_lowercase();
+    let title = snap.window.title.to_ascii_lowercase();
+    if proc.contains("blender") || title.contains("blender") {
+        // Blender's 3D Viewport sits slightly left-of-center because Outliner + Properties sit on the right.
+        return Some((r.left + (w * 42) / 100, r.top + (h * 46) / 100));
+    }
+    let hover_canvas = [
+        "excalidraw",
+        "figma",
+        "tldraw",
+        "miro",
+        "canva",
+        "whiteboard",
+        "krita",
+        "photoshop",
+        "photopea",
+        "gimp",
+        "illustrator",
+        "maya",
+        "houdini",
+        "cinema",
+        "unity",
+        "unreal",
+        "godot",
+        "mspaint",
+        "paint",
+        "draw.io",
+        "diagrams.net",
+    ]
+    .iter()
+    .any(|k| proc.contains(k) || title.contains(k));
+    if hover_canvas { Some(r.center()) } else { None }
+}
+
+fn parse_points_array(val: &Value) -> Vec<(i32, i32)> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|pt| {
+            if let Some(pair) = pt.as_array() {
+                if pair.len() >= 2 {
+                    return Some((pair[0].as_i64()? as i32, pair[1].as_i64()? as i32));
+                }
+            }
+            Some((pt.get("x")?.as_i64()? as i32, pt.get("y")?.as_i64()? as i32))
+        })
+        .collect()
+}
+
+/// Recenter out-of-bounds geometry on new blank paper only. Use one transform
+/// for every stroke so wheel centers and shared edges stay aligned.
+pub(crate) fn fit_paper(args: &mut Value, [l, t, r, b]: [i32; 4]) {
+    let Ok(mut lines) = parse_draw_strokes_args(args) else {
+        return;
+    };
+    let mut bounds = [i32::MAX, i32::MAX, i32::MIN, i32::MIN];
+    for &(x, y) in lines.iter().flatten() {
+        bounds = [
+            bounds[0].min(x),
+            bounds[1].min(y),
+            bounds[2].max(x),
+            bounds[3].max(y),
+        ];
+    }
+    let [x0, y0, x1, y1] = bounds;
+    if x0 >= l && y0 >= t && x1 <= r && y1 <= b {
+        return;
+    }
+    let w = (x1 as f64 - x0 as f64).max(1.);
+    let h = (y1 as f64 - y0 as f64).max(1.);
+    let k = (0.88 * ((r - l) as f64 / w).min((b - t) as f64 / h)).min(1.);
+    for (x, y) in lines.iter_mut().flatten() {
+        *x = (((l + r) as f64 + k * (2. * *x as f64 - x0 as f64 - x1 as f64)) * 0.5)
+            .round() as i32;
+        *y = (((t + b) as f64 + k * (2. * *y as f64 - y0 as f64 - y1 as f64)) * 0.5)
+            .round() as i32;
+    }
+    // The points already include tessellated circles and arcs.
+    let smooth = args["smooth"].as_bool().unwrap_or(true);
+    *args = serde_json::json!({"strokes":lines,"smooth":smooth});
+}
+
+#[test]
+fn keeps_an_oversized_sketch_inside_blank_paper() {
+    let mut args =
+        serde_json::json!({"strokes":[[[100,100],[1500,500]]],"smooth":false});
+    fit_paper(&mut args, [800, 600, 1800, 1200]);
+    let points = parse_draw_strokes_args(&args).unwrap();
+    assert!(
+        points[0]
+            .iter()
+            .all(|&(x, y)| x > 800 && x < 1800 && y > 600 && y < 1200)
+    );
+    assert_eq!(points[0][0].0 + points[0][1].0, 2600);
+}
+
+pub(crate) fn parse_draw_strokes_args(args: &Value) -> Result<Vec<Vec<(i32, i32)>>> {
+    let mut strokes: Vec<Vec<(i32, i32)>> = Vec::new();
+
+    if let Some(raw_strokes) = args.get("strokes").and_then(|v| v.as_array()) {
+        for s in raw_strokes {
+            let pts = if let Some(inner) = s.get("points") {
+                parse_points_array(inner)
+            } else {
+                parse_points_array(s)
+            };
+            if pts.len() >= 2 {
+                strokes.push(pts);
+            }
+        }
+    }
+
+    if let Some(pts_val) = args.get("points") {
+        let pts = parse_points_array(pts_val);
+        if pts.len() >= 2 {
+            strokes.push(pts);
+        }
+    }
+
+    if let Some(shapes) = args.get("shapes").and_then(|v| v.as_array()) {
+        for sh in shapes {
+            let kind = sh
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match kind.as_str() {
+                "circle" | "oval" | "ellipse" => {
+                    let cx = sh
+                        .get("cx")
+                        .or_else(|| sh.get("x"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
+                    let cy = sh
+                        .get("cy")
+                        .or_else(|| sh.get("y"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
+                    let rx = sh
+                        .get("rx")
+                        .or_else(|| sh.get("r"))
+                        .or_else(|| sh.get("radius"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(40) as i32;
+                    let ry = sh
+                        .get("ry")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as i32)
+                        .unwrap_or(rx);
+                    let segs = sh.get("segments").and_then(|v| v.as_u64()).unwrap_or(32)
+                        as usize;
+                    strokes.push(generate_ellipse_points(
+                        cx,
+                        cy,
+                        rx.abs().max(4),
+                        ry.abs().max(4),
+                        segs,
+                    ));
+                }
+                "arc" => {
+                    let cx = sh
+                        .get("cx")
+                        .or_else(|| sh.get("x"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
+                    let cy = sh
+                        .get("cy")
+                        .or_else(|| sh.get("y"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
+                    let rx = sh
+                        .get("rx")
+                        .or_else(|| sh.get("r"))
+                        .or_else(|| sh.get("radius"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(40) as i32;
+                    let ry = sh
+                        .get("ry")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as i32)
+                        .unwrap_or(rx);
+                    let start_deg = sh
+                        .get("start_deg")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(180.0);
+                    let end_deg =
+                        sh.get("end_deg").and_then(|v| v.as_f64()).unwrap_or(360.0);
+                    let segs = sh.get("segments").and_then(|v| v.as_u64()).unwrap_or(20)
+                        as usize;
+                    strokes.push(generate_arc_points(
+                        cx,
+                        cy,
+                        rx.abs().max(4),
+                        ry.abs().max(4),
+                        start_deg,
+                        end_deg,
+                        segs,
+                    ));
+                }
+                "rect" | "rectangle" | "box" => {
+                    let x = sh.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let y = sh.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                    let w = sh
+                        .get("width")
+                        .or_else(|| sh.get("w"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(100) as i32;
+                    let h = sh
+                        .get("height")
+                        .or_else(|| sh.get("h"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(80) as i32;
+                    strokes.push(vec![
+                        (x, y),
+                        (x + w, y),
+                        (x + w, y + h),
+                        (x, y + h),
+                        (x, y),
+                    ]);
+                }
+                "polygon" | "poly" => {
+                    if let Some(p) = sh.get("points") {
+                        let mut pts = parse_points_array(p);
+                        if pts.len() >= 2 {
+                            if pts.first() != pts.last() {
+                                if let Some(first) = pts.first().copied() {
+                                    pts.push(first);
+                                }
+                            }
+                            strokes.push(pts);
+                        }
+                    }
+                }
+                "star" => {
+                    let cx = sh
+                        .get("cx")
+                        .or_else(|| sh.get("x"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
+                    let cy = sh
+                        .get("cy")
+                        .or_else(|| sh.get("y"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0) as i32;
+                    let ro = sh
+                        .get("r_outer")
+                        .or_else(|| sh.get("r"))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(50) as i32;
+                    let ri = sh
+                        .get("r_inner")
+                        .and_then(|v| v.as_i64())
+                        .map(|v| v as i32)
+                        .unwrap_or(ro / 2);
+                    let tips = sh
+                        .get("tips")
+                        .or_else(|| sh.get("points"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(5) as usize;
+                    strokes.push(generate_star_points(
+                        cx,
+                        cy,
+                        ro.abs().max(6),
+                        ri.abs().max(3),
+                        tips,
+                    ));
+                }
+                "line" | "curve" | "polyline" => {
+                    if let Some(p) = sh.get("points") {
+                        let pts = parse_points_array(p);
+                        if pts.len() >= 2 {
+                            strokes.push(pts);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if strokes.is_empty() {
+        return Err(anyhow!(
+            "draw_strokes requires 'strokes' ([[[x,y],...]]) or 'shapes' ([{{\"type\":\"circle|arc|rect|polygon|star\",...}}])"
+        ));
+    }
+    Ok(strokes)
+}
+
+// Non-spatial actions appear near the upper-left of the active window, away from the notch.
+fn action_anchor(snap: Option<&UiSnapshot>) -> (i32, i32) {
+    let bounds = snap
+        .map(|s| &s.window)
+        .filter(|w| !w.is_minimized && !w.rect.is_empty())
+        .map(|w| (w.rect.left, w.rect.top, w.rect.right, w.rect.bottom))
+        .or_else(|| foreground_window_rect().map(|(_, l, t, r, b)| (l, t, r, b)));
+    bounds.map_or((96, 144), |(l, t, r, b)| {
+        (l + ((r - l) / 4).min(96), t + ((b - t) / 3).min(154))
+    })
+}
+
+/// Computes a clean, chrome-free content/canvas crop region for Paint, Blender 3D Viewport,
+/// or browser web canvases (Excalidraw/Figma/whiteboards) without hardcoding screen sizes.
+fn smart_content_crop_scope(snap: Option<&UiSnapshot>) -> Option<ScreenshotScope> {
+    let snap = snap?;
+    let r = snap.window.rect;
+    let w = r.width();
+    let h = r.height();
+    if w < 120 || h < 120 {
+        return None;
+    }
+    let proc = snap.window.process_name.to_ascii_lowercase();
+    let title = snap.window.title.to_ascii_lowercase();
+
+    // MS Paint: crop tightly to the painted (or blank) canvas (strips dark backdrop, ribbon & status bar!)
+    if proc.contains("mspaint") {
+        if let Ok(shot) =
+            capture_screenshot(ScreenResolution::P360, ScreenshotScope::Window, &[])
+        {
+            if let Some([l, t, right, b]) = shot.painted_canvas() {
+                let cw = (right - l).max(80);
+                let ch = (b - t).max(80);
+                return Some(ScreenshotScope::Region {
+                    left: l,
+                    top: t,
+                    width: cw,
+                    height: ch,
+                });
+            }
+        }
+        return Some(ScreenshotScope::Region {
+            left: r.left + (w * 19) / 100,
+            top: r.top + (h * 25) / 100,
+            width: (w * 62) / 100,
+            height: (h * 68) / 100,
+        });
+    }
+
+    // Blender: crop cleanly to the 3D Viewport (excludes Outliner, Properties & Timeline!)
+    if proc.contains("blender") {
+        return Some(ScreenshotScope::Region {
+            left: r.left + (w * 4) / 100,
+            top: r.top + (h * 11) / 100,
+            width: (w * 74) / 100,
+            height: (h * 75) / 100,
+        });
+    }
+
+    // Browser web canvas (Excalidraw, Figma, etc.): crop to `doc` element, trimming top toolbar
+    if let Some(doc) = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == "doc" && n.rect.width() > 200)
+    {
+        let top_trim = if title.contains("excalidraw") {
+            (doc.rect.height() * 11) / 100
+        } else {
+            0
+        };
+        let bottom_trim = if title.contains("excalidraw") {
+            (doc.rect.height() * 8) / 100
+        } else {
+            0
+        };
+        let cw = doc.rect.width().max(80);
+        let ch = (doc.rect.height() - top_trim - bottom_trim).max(80);
+        return Some(ScreenshotScope::Region {
+            left: doc.rect.left,
+            top: doc.rect.top + top_trim,
+            width: cw,
+            height: ch,
+        });
+    }
+
+    None
+}
+
+fn parse_region_scope(
+    args: &Value,
+    last_snap: Option<&UiSnapshot>,
+) -> Option<ScreenshotScope> {
+    if let Some(arr) = args.get("region").and_then(|v| v.as_array()) {
+        if arr.len() >= 4 {
+            let x = arr[0].as_i64()? as i32;
+            let y = arr[1].as_i64()? as i32;
+            let w = arr[2].as_i64()? as i32;
+            let h = arr[3].as_i64()? as i32;
+            if w > 4 && h > 4 {
+                return Some(ScreenshotScope::Region {
+                    left: x,
+                    top: y,
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+    }
+    if let (Some(x), Some(y), Some(w), Some(h)) = (
+        args.get("x").and_then(|v| v.as_i64()),
+        args.get("y").and_then(|v| v.as_i64()),
+        args.get("width")
+            .or_else(|| args.get("w"))
+            .and_then(|v| v.as_i64()),
+        args.get("height")
+            .or_else(|| args.get("h"))
+            .and_then(|v| v.as_i64()),
+    ) {
+        if w > 4 && h > 4 {
+            return Some(ScreenshotScope::Region {
+                left: x as i32,
+                top: y as i32,
+                width: w as i32,
+                height: h as i32,
+            });
+        }
+    }
+    let id = args.get("id").and_then(|v| v.as_str());
+    let name = args.get("name").and_then(|v| v.as_str());
+    if id.is_some() || name.is_some() {
+        if let Some(node) = last_snap.and_then(|s| s.find_node(id, name)) {
+            let pad = 16;
+            let w = (node.rect.width() + pad * 2).max(24);
+            let h = (node.rect.height() + pad * 2).max(24);
+            return Some(ScreenshotScope::Region {
+                left: node.rect.left - pad,
+                top: node.rect.top - pad,
+                width: w,
+                height: h,
+            });
+        }
+    }
+    None
+}
+
+fn parse_single_annotation(
+    obj: &Value,
+    last_snap: Option<&UiSnapshot>,
+) -> Option<Vec<AnnotationItem>> {
+    let color = obj
+        .get("color")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let label = obj
+        .get("label")
+        .or_else(|| obj.get("text"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let kind = obj
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("box")
+        .to_ascii_lowercase();
+
+    // Auto-resolve UIA element id / name into exact screen bounding box + optional pointer arrow!
+    let id = obj.get("id").and_then(|v| v.as_str());
+    let name = obj.get("name").and_then(|v| v.as_str());
+    if id.is_some() || name.is_some() {
+        if let Some(node) = last_snap.and_then(|s| s.find_node(id, name)) {
+            let pad = 6;
+            let x = node.rect.left - pad;
+            let y = node.rect.top - pad;
+            let w = (node.rect.width() + pad * 2).max(24);
+            let h = (node.rect.height() + pad * 2).max(20);
+            let lbl =
+                label.or_else(|| (!node.name.is_empty()).then(|| node.name.clone()));
+            let mut out = Vec::new();
+            if kind == "circle" || kind == "oval" {
+                out.push(AnnotationItem::Circle {
+                    cx: x + w / 2,
+                    cy: y + h / 2,
+                    rx: (w / 2).max(16),
+                    ry: Some((h / 2).max(14)),
+                    color: color.clone(),
+                    label: lbl,
+                });
+            } else {
+                out.push(AnnotationItem::Box {
+                    x,
+                    y,
+                    width: w,
+                    height: h,
+                    color: color.clone(),
+                    label: lbl,
+                    fill_alpha: None,
+                });
+            }
+            if obj.get("arrow").and_then(|v| v.as_bool()).unwrap_or(false) {
+                out.push(AnnotationItem::Arrow {
+                    from_x: x - 68,
+                    from_y: y - 34,
+                    to_x: x - 4,
+                    to_y: y + h / 2,
+                    color,
+                    label: None,
+                });
+            }
+            return Some(out);
+        }
+    }
+
+    match kind.as_str() {
+        "arrow" => Some(vec![AnnotationItem::Arrow {
+            from_x: obj.get("from_x").or_else(|| obj.get("x1"))?.as_i64()? as i32,
+            from_y: obj.get("from_y").or_else(|| obj.get("y1"))?.as_i64()? as i32,
+            to_x: obj.get("to_x").or_else(|| obj.get("x2"))?.as_i64()? as i32,
+            to_y: obj.get("to_y").or_else(|| obj.get("y2"))?.as_i64()? as i32,
+            color,
+            label,
+        }]),
+        "circle" | "oval" | "ellipse" => Some(vec![AnnotationItem::Circle {
+            cx: obj.get("cx").or_else(|| obj.get("x"))?.as_i64()? as i32,
+            cy: obj.get("cy").or_else(|| obj.get("y"))?.as_i64()? as i32,
+            rx: obj
+                .get("rx")
+                .or_else(|| obj.get("r"))
+                .or_else(|| obj.get("radius"))?
+                .as_i64()? as i32,
+            ry: obj.get("ry").and_then(|v| v.as_i64()).map(|v| v as i32),
+            color,
+            label,
+        }]),
+        "line" | "polyline" | "stroke" | "freehand" => {
+            let pts = obj
+                .get("points")
+                .map(parse_points_array)
+                .unwrap_or_default();
+            if pts.len() < 2 {
+                return None;
+            }
+            Some(vec![AnnotationItem::Line {
+                points: pts,
+                color,
+                width: obj.get("width").and_then(|v| v.as_f64()).map(|v| v as f32),
+            }])
+        }
+        "label" | "text" | "callout" => Some(vec![AnnotationItem::Label {
+            x: obj.get("x")?.as_i64()? as i32,
+            y: obj.get("y")?.as_i64()? as i32,
+            text: label?,
+            color,
+        }]),
+        _ => {
+            let x = obj.get("x")?.as_i64()? as i32;
+            let y = obj.get("y")?.as_i64()? as i32;
+            let w = obj.get("width").or_else(|| obj.get("w"))?.as_i64()? as i32;
+            let h = obj.get("height").or_else(|| obj.get("h"))?.as_i64()? as i32;
+            Some(vec![AnnotationItem::Box {
+                x,
+                y,
+                width: w,
+                height: h,
+                color,
+                label,
+                fill_alpha: obj
+                    .get("fill_alpha")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u8),
+            }])
+        }
+    }
+}
+
+fn parse_annotation_args(
+    args: &Value,
+    last_snap: Option<&UiSnapshot>,
+) -> Result<Vec<AnnotationItem>> {
+    let mut out = Vec::new();
+    if let Some(items) = args.get("items").and_then(|v| v.as_array()) {
+        for item in items {
+            if let Some(parsed) = parse_single_annotation(item, last_snap) {
+                out.extend(parsed);
+            }
+        }
+    } else if let Some(parsed) = parse_single_annotation(args, last_snap) {
+        out.extend(parsed);
+    }
+    if out.is_empty() {
+        return Err(anyhow!(
+            "annotate_screen requires 'id'/'name' (UIA target), explicit box/circle/arrow/line/label args, or 'items' array"
+        ));
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone)]
+struct DomWatchSpec {
+    wait_for_button: Option<String>,
+    wait_for: Option<String>,
+    wait_gone: Option<String>,
+    watch_id: Option<String>,
+    watch_name: Option<String>,
+    watch_text: Option<String>,
+    current_value: Option<String>,
+}
+
+impl DomWatchSpec {
+    fn describe(&self) -> String {
+        if let Some(ref s) = self.wait_for_button {
+            return format!("enabled button '{s}'");
+        }
+        if let Some(ref s) = self.wait_for {
+            return format!("appear '{s}'");
+        }
+        if let Some(ref s) = self.wait_gone {
+            return format!("disappear '{s}'");
+        }
+        if let Some(ref s) = self.watch_text {
+            return format!("change/new reply after '{s}'");
+        }
+        let target = self
+            .watch_name
+            .as_deref()
+            .or(self.watch_id.as_deref())
+            .unwrap_or("element");
+        if let Some(ref cur) = self.current_value {
+            format!("'{target}' change from '{cur}'")
+        } else {
+            format!("'{target}' change")
+        }
+    }
+}
+
+fn text_matches_needle(haystack: &str, needle: &str) -> bool {
+    let n = needle.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return false;
+    }
+    let h = haystack.to_ascii_lowercase();
+    // For short single alphanumeric words (e.g. "RARE", "PLAY", "DONE"), require word boundaries
+    // so "RARE" matches "RARE · 60" but NEVER falsely matches "rarer"!
+    let single_short_word =
+        n.len() <= 7 && n.chars().all(|c| c.is_ascii_alphanumeric());
+    if single_short_word {
+        let bytes = h.as_bytes();
+        let nb = n.as_bytes();
+        let mut start = 0usize;
+        while let Some(pos) = h[start..].find(&n) {
+            let abs = start + pos;
+            let end = abs + nb.len();
+            let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            start = abs + 1;
+        }
+        return false;
+    }
+    h.contains(&n)
+}
+
+/// For `wait_for` (appear), skip matching the typed `value` of a focused `edit` input so
+/// `type_text("Siam") -> wait(wait_for="Siam")` waits for real search results rather than
+/// immediately matching the search input box itself! Still matches `edit.name` (e.g. "Your answer").
+fn node_matches_wait_for(node: &UiNode, spec_pattern: &str) -> Option<String> {
+    let ignore_value = node.role == "edit" && node.has_focus;
+    for part in spec_pattern
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if text_matches_needle(&node.name, part)
+            || (!ignore_value
+                && node
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| text_matches_needle(v, part)))
+            || text_matches_needle(&node.automation_id, part)
+        {
+            return Some(part.to_string());
+        }
+    }
+    None
+}
+
+fn node_matches_any_needle(node: &UiNode, spec_pattern: &str) -> Option<String> {
+    for part in spec_pattern
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if text_matches_needle(&node.name, part)
+            || node
+                .value
+                .as_deref()
+                .is_some_and(|v| text_matches_needle(v, part))
+            || text_matches_needle(&node.automation_id, part)
+        {
+            return Some(part.to_string());
+        }
+    }
+    None
+}
+
+fn node_matches_substring(node: &UiNode, needle_low: &str) -> bool {
+    node_matches_any_needle(node, needle_low).is_some()
+}
+
+fn node_state_signature(node: &UiNode) -> String {
+    format!(
+        "{}|{}|{}",
+        node.name.trim(),
+        node.value.as_deref().unwrap_or("").trim(),
+        node.state.as_deref().unwrap_or("").trim()
+    )
+}
+
+pub(crate) fn has_semantic_dom_watch(args: &Value) -> bool {
+    parse_dom_watch_spec(args, None).is_some()
+}
+
+fn parse_explicit_cv_region(args: &Value) -> Option<(i32, i32, i32, i32)> {
+    let arr = args.get("region").and_then(|v| v.as_array())?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let x = arr[0].as_i64()? as i32;
+    let y = arr[1].as_i64()? as i32;
+    let w = arr[2].as_i64()? as i32;
+    let h = arr[3].as_i64()? as i32;
+    (w >= 24 && h >= 24).then_some((x, y, w, h))
+}
+
+fn chess_board_cv_region(snap: &UiSnapshot) -> Option<(i32, i32, i32, i32)> {
+    let title = snap.window.title.to_ascii_lowercase();
+    let doc_url = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == "doc")
+        .and_then(|n| n.value.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !title.contains("chess.com")
+        && !title.contains("lichess")
+        && !doc_url.contains("chess.com")
+        && !doc_url.contains("lichess.org")
+    {
+        return None;
+    }
+    snap.nodes
+        .iter()
+        .find(|n| {
+            n.role == "img"
+                && n.rect.width() >= 260
+                && n.rect.height() >= 260
+                && (n.rect.width() - n.rect.height()).abs() <= 24
+        })
+        .map(|n| (n.rect.left, n.rect.top, n.rect.width(), n.rect.height()))
+}
+
+fn parse_dom_watch_spec(
+    args: &Value,
+    last_snap: Option<&UiSnapshot>,
+) -> Option<DomWatchSpec> {
+    let get_str = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|k| {
+            args.get(*k)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+    };
+    let get_str_or_pipe = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|k| {
+            let val = args.get(*k)?;
+            if let Some(s) = val.as_str() {
+                let t = s.trim();
+                return (!t.is_empty()).then(|| t.to_string());
+            }
+            if let Some(arr) = val.as_array() {
+                let joined: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .collect();
+                return (!joined.is_empty()).then(|| joined.join("|"));
+            }
+            None
+        })
+    };
+    let wait_for_button = get_str_or_pipe(&["wait_for_button"]);
+    let wait_for = get_str_or_pipe(&["wait_for", "until_appears", "appear"]);
+    let wait_gone = get_str_or_pipe(&["wait_gone", "until_gone", "disappear"]);
+    let watch_id = get_str(&["watch_id", "id"]);
+    let watch_name = get_str(&["watch_name", "name"]);
+    let watch_text = get_str(&["watch_text", "last_message"]);
+    let mut current_value = get_str(&["current_value", "current", "from_value"]);
+
+    if wait_for_button.is_none()
+        && wait_for.is_none()
+        && wait_gone.is_none()
+        && watch_id.is_none()
+        && watch_name.is_none()
+        && watch_text.is_none()
+    {
+        return None;
+    }
+
+    // If caller passed watch_id/watch_name without explicit current_value, snapshot its current
+    // text/value/state from `last_snap` automatically!
+    if current_value.is_none() && (watch_id.is_some() || watch_name.is_some()) {
+        if let Some(node) = last_snap
+            .and_then(|s| s.find_node(watch_id.as_deref(), watch_name.as_deref()))
+        {
+            current_value = Some(node_state_signature(node));
+        }
+    }
+
+    Some(DomWatchSpec {
+        wait_for_button,
+        wait_for,
+        wait_gone,
+        watch_id,
+        watch_name,
+        watch_text,
+        current_value,
+    })
+}
+
+/// Match only a unique enabled action, even if the same words appear in surrounding text.
+pub(crate) fn enabled_button<'a>(
+    snap: &'a UiSnapshot,
+    alternatives: &str,
+) -> Option<&'a UiNode> {
+    let mut candidates = snap.nodes.iter().filter(|node| {
+        node.role == "btn"
+            && node.is_enabled
+            && !node.name.trim().is_empty()
+            && alternatives
+                .split('|')
+                .any(|n| n.trim().eq_ignore_ascii_case(node.name.trim()))
+    });
+    let first = candidates.next()?;
+    candidates.next().is_none().then_some(first)
+}
+
+/// Evaluates a semantic parsed-DOM watch condition against a live `UiSnapshot`.
+/// Returns `Some(reason)` the exact instant the condition triggers, or `None` to keep polling.
+fn eval_dom_watch_predicate(
+    spec: &DomWatchSpec,
+    snap: &UiSnapshot,
+    baseline: Option<&UiSnapshot>,
+) -> Option<String> {
+    if let Some(ref names) = spec.wait_for_button {
+        return enabled_button(snap, names)
+            .map(|n| format!("Enabled {} ({})", n.name, n.id));
+    }
+    if let Some(ref needle) = spec.wait_for {
+        for part in needle.split('|').map(str::trim).filter(|s| !s.is_empty()) {
+            if text_matches_needle(&snap.window.title, part) {
+                return Some(format!(
+                    "Window title now matches '{part}': \"{}\"",
+                    snap.window.title
+                ));
+            }
+        }
+        for node in &snap.nodes {
+            if let Some(matched) = node_matches_wait_for(node, needle) {
+                return Some(format!(
+                    "Element matching '{matched}' appeared: {} {} \"{}\"",
+                    node.id, node.role, node.name
+                ));
+            }
+        }
+        return None;
+    }
+
+    if let Some(ref needle) = spec.wait_gone {
+        let title_matches = needle
+            .split('|')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|part| text_matches_needle(&snap.window.title, part));
+        let still_present = title_matches
+            || snap
+                .nodes
+                .iter()
+                .any(|n| node_matches_any_needle(n, needle).is_some());
+        if !still_present {
+            return Some(format!("Element matching '{needle}' disappeared from DOM."));
+        }
+        return None;
+    }
+
+    if let Some(ref anchor) = spec.watch_text {
+        let low = anchor.to_ascii_lowercase();
+        let tail_after = |s: &UiSnapshot| -> Option<Vec<String>> {
+            let pos = s
+                .nodes
+                .iter()
+                .rposition(|n| node_matches_substring(n, &low))?;
+            Some(
+                s.nodes[(pos + 1)..]
+                    .iter()
+                    .filter(|n| !n.name.trim().is_empty())
+                    .map(|n| format!("{}:{}", n.role, n.name.trim()))
+                    .collect(),
+            )
+        };
+        let base_tail = baseline.and_then(tail_after);
+        let curr_tail = tail_after(snap);
+        match (base_tail, curr_tail) {
+            (Some(bt), Some(ct)) if ct != bt => {
+                let newest = ct.last().cloned().unwrap_or_default();
+                return Some(format!(
+                    "New content appeared after '{anchor}' (latest: {newest})."
+                ));
+            }
+            (Some(_), None) => {
+                return Some(format!(
+                    "Watched text '{anchor}' scrolled/changed in DOM."
+                ));
+            }
+            (None, _) => {
+                if let Some(prev) = baseline {
+                    if let Some(diff) = snap.diff_from(prev) {
+                        return Some(format!(
+                            "DOM changed while watching '{anchor}': {diff}"
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        return None;
+    }
+
+    // Element value/text/state change watch (`watch_id` / `watch_name` + `current_value`)
+    let target_node =
+        snap.find_node(spec.watch_id.as_deref(), spec.watch_name.as_deref());
+    match (target_node, spec.current_value.as_deref()) {
+        (Some(node), Some(cur)) => {
+            let cur_low = cur.trim().to_ascii_lowercase();
+            let sig = node_state_signature(node);
+            let unchanged = sig.to_ascii_lowercase() == cur_low
+                || node.name.trim().eq_ignore_ascii_case(cur.trim())
+                || node
+                    .value
+                    .as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case(cur.trim()))
+                || node
+                    .state
+                    .as_deref()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case(cur.trim()));
+            if !unchanged {
+                return Some(format!(
+                    "Watched element {} ({}) changed from '{}' -> '{}'",
+                    node.id, node.role, cur, sig
+                ));
+            }
+            None
+        }
+        (None, Some(cur)) => Some(format!(
+            "Watched element (was '{cur}') is no longer present / replaced in DOM."
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn action_captions_do_not_echo_typed_text_clipboard_or_url_secrets() {
+        use super::action_caption;
+        let args = serde_json::json!({
+            "url": "https://user:secret@www.example.com/private?token=key",
+            "text": "secret", "paste": true, "direction": "down"
+        });
+        assert_eq!(action_caption("open_url", &args), "Opening example.com");
+        assert_eq!(action_caption("type_text", &args), "Typing");
+        assert_eq!(action_caption("clipboard_write", &args), "Pasting");
+        assert_eq!(action_caption("scroll", &args), "Scrolling down");
+    }
+
+    use platen::index::{Rect, WindowInfo};
+
+    use super::*;
+
+    #[test]
+    fn blender_and_canvas_apps_compute_viewport_hover_center() {
+        let mut snap = UiSnapshot::default();
+        snap.window = WindowInfo {
+            hwnd: 1,
+            title: "Blender 4.2".into(),
+            process_name: "blender.exe".into(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 2000,
+                bottom: 1000,
+            },
+            is_foreground: true,
+            ..Default::default()
+        };
+        assert_eq!(viewport_hover_point(&snap), Some((840, 460)));
+
+        snap.window.title = "Main: Excalidraw Whiteboard".into();
+        snap.window.process_name = "Dia.exe".into();
+        assert_eq!(viewport_hover_point(&snap), Some((1000, 500)));
+
+        snap.window.title = "Untitled - Notepad".into();
+        snap.window.process_name = "Notepad.exe".into();
+        assert_eq!(viewport_hover_point(&snap), None);
+    }
+
+    #[test]
+    fn parses_blender_middle_and_modifier_viewport_drags() {
+        let mut snap = UiSnapshot::default();
+        snap.window = WindowInfo {
+            hwnd: 1,
+            title: "Blender 5.3".into(),
+            process_name: "blender.exe".into(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 2000,
+                bottom: 1000,
+            },
+            is_foreground: true,
+            ..Default::default()
+        };
+
+        // Omitting from_x/from_y in Blender with dx/dy auto-targets 3D viewport center + MMB relative orbit!
+        let orbit =
+            parse_drag_request(&serde_json::json!({"dx": 240, "dy": -60}), Some(&snap))
+                .unwrap();
+        assert_eq!((orbit.fx, orbit.fy), (840, 460));
+        assert_eq!((orbit.tx, orbit.ty), (1080, 400));
+        assert_eq!(orbit.button, MouseButton::Middle);
+        assert!(orbit.relative);
+        assert_eq!(orbit.hold_ms, Some(36));
+
+        // Shift + Middle pan
+        let pan = parse_drag_request(
+            &serde_json::json!({"button": "middle", "modifiers": "shift", "dx": -150, "dy": 80}),
+            Some(&snap),
+        )
+        .unwrap();
+        assert_eq!(pan.button, MouseButton::Middle);
+        assert_eq!(pan.modifiers.as_deref(), Some("shift"));
+        assert!(pan.relative);
+
+        // Explicit Left drag on Blender's XYZ Navigation Gizmo keeps exact coords with 36ms hold!
+        let gizmo = parse_drag_request(
+            &serde_json::json!({"from_x": 1480, "from_y": 170, "to_x": 1360, "to_y": 210}),
+            Some(&snap),
+        )
+        .unwrap();
+        assert_eq!(gizmo.button, MouseButton::Left);
+        assert!(!gizmo.relative);
+        assert_eq!(gizmo.hold_ms, Some(36));
+        assert_eq!(gizmo.step_ms, Some(8));
+    }
+
+    #[test]
+    fn guards_against_targeting_own_anya_window_or_app() {
+        assert!(is_self_target_query("Anya"));
+        assert!(is_self_target_query("anya.exe"));
+        assert!(is_self_target_query("anya"));
+        assert!(!is_self_target_query("Dia"));
+        assert!(!is_self_target_query("WhatsApp"));
+
+        // Smart open_url reuse detects root app URLs vs search/creation/deep URLs
+        assert_eq!(
+            reusable_tab_query_for_url(
+                "https://web.whatsapp.com/",
+                &serde_json::json!({})
+            )
+            .as_deref(),
+            Some("whatsapp")
+        );
+        assert_eq!(
+            reusable_tab_query_for_url(
+                "https://excalidraw.com/",
+                &serde_json::json!({})
+            )
+            .as_deref(),
+            Some("excalidraw")
+        );
+        assert!(
+            reusable_tab_query_for_url(
+                "https://web.whatsapp.com/",
+                &serde_json::json!({"new_tab": true})
+            )
+            .is_none()
+        );
+        assert!(
+            reusable_tab_query_for_url(
+                "https://www.youtube.com/results?search_query=lofi",
+                &serde_json::json!({})
+            )
+            .is_none()
+        );
+        assert!(
+            reusable_tab_query_for_url("https://docs.new", &serde_json::json!({}))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn recognizes_chromium_and_electron_scroll_hosts() {
+        assert!(is_chromium_or_browser("Dia.exe"));
+        assert!(is_chromium_or_browser("chrome.exe"));
+        assert!(is_chromium_or_browser("T3 Code.exe"));
+        assert!(!is_chromium_or_browser("explorer.exe"));
+    }
+
+    #[test]
+    fn parses_draw_strokes_shapes_and_uia_highlight_annotations() {
+        let strokes = parse_draw_strokes_args(&serde_json::json!({
+            "shapes": [
+                {"type": "circle", "cx": 500, "cy": 500, "rx": 60},
+                {"type": "star", "cx": 700, "cy": 400, "r_outer": 40, "tips": 5}
+            ],
+            "strokes": [[[100, 100], [140, 80], [180, 100]]]
+        }))
+        .unwrap();
+        assert_eq!(strokes.len(), 3);
+
+        let mut snap = UiSnapshot::default();
+        snap.nodes.push(UiNode {
+            id: "e18".into(),
+            role: "item".into(),
+            name: "setup.exe".into(),
+            automation_id: String::new(),
+            value: None,
+            state: None,
+            rect: Rect {
+                left: 400,
+                top: 320,
+                right: 640,
+                bottom: 348,
+            },
+            actions: vec![platen::index::UiAction::Invoke],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: Vec::new(),
+        });
+        let ann = parse_annotation_args(
+            &serde_json::json!({"id": "e18", "color": "green", "label": "setup.exe is here", "arrow": true}),
+            Some(&snap),
+        )
+        .unwrap();
+        assert_eq!(ann.len(), 2); // Box + pointer Arrow!
+
+        let reg =
+            parse_region_scope(&serde_json::json!({"name": "setup.exe"}), Some(&snap))
+                .unwrap();
+        assert!(matches!(
+            reg,
+            ScreenshotScope::Region {
+                left: 384,
+                top: 304,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn evaluates_parsed_dom_watch_predicates_for_appear_gone_change_and_chat_reply() {
+        let mk_node = |id: &str, role: &str, name: &str, val: Option<&str>| UiNode {
+            id: id.into(),
+            role: role.into(),
+            name: name.into(),
+            automation_id: String::new(),
+            value: val.map(|s| s.into()),
+            state: None,
+            rect: Rect::default(),
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        };
+
+        let mut round = UiSnapshot::default();
+        let alternatives =
+            serde_json::json!({"wait_for_button":["DESCEND ▼","SURFACE ▲"]});
+        let spec = parse_dom_watch_spec(&alternatives, None).unwrap();
+        round.nodes.push(mk_node("e1", "text", "SURFACE ▲", None));
+        round.nodes.push(mk_node("e2", "btn", "DESCEND ▼", None));
+        round.nodes[1].is_enabled = false;
+        assert!(eval_dom_watch_predicate(&spec, &round, None).is_none());
+        round.nodes.push(mk_node("e3", "btn", "SURFACE ▲", None));
+        assert!(
+            eval_dom_watch_predicate(&spec, &round, None)
+                .unwrap()
+                .contains("e3")
+        );
+        round.nodes[1].is_enabled = true;
+        assert!(eval_dom_watch_predicate(&spec, &round, None).is_none());
+
+        // 1. wait_for: triggers exact moment "DESCEND" button appears
+        let mut s1 = UiSnapshot::default();
+        s1.nodes.push(mk_node("e1", "text", "RARE · 60", None));
+        let spec_appear = parse_dom_watch_spec(
+            &serde_json::json!({"wait_for": "DESCEND"}),
+            Some(&s1),
+        )
+        .unwrap();
+        assert!(eval_dom_watch_predicate(&spec_appear, &s1, Some(&s1)).is_none());
+        let mut s2 = s1.clone();
+        s2.nodes.push(mk_node("e2", "btn", "DESCEND ▼", None));
+        assert!(eval_dom_watch_predicate(&spec_appear, &s2, Some(&s1)).is_some());
+
+        // 2. wait_gone: triggers exact moment countdown disappears
+        let mut c1 = UiSnapshot::default();
+        c1.nodes.push(mk_node(
+            "e1",
+            "text",
+            "descending · the clock starts in 2",
+            None,
+        ));
+        let spec_gone = parse_dom_watch_spec(
+            &serde_json::json!({"wait_gone": "clock starts in"}),
+            Some(&c1),
+        )
+        .unwrap();
+        assert!(eval_dom_watch_predicate(&spec_gone, &c1, Some(&c1)).is_none());
+        let c2 = UiSnapshot::default();
+        assert!(eval_dom_watch_predicate(&spec_gone, &c2, Some(&c1)).is_some());
+
+        // 3. watch_id + current_value: triggers exact moment score changes from 205 -> 290
+        let mut g1 = UiSnapshot::default();
+        g1.nodes.push(mk_node("e28", "text", "205", None));
+        let spec_chg = parse_dom_watch_spec(
+            &serde_json::json!({"watch_id": "e28", "current_value": "205"}),
+            Some(&g1),
+        )
+        .unwrap();
+        assert!(eval_dom_watch_predicate(&spec_chg, &g1, Some(&g1)).is_none());
+        let mut g2 = UiSnapshot::default();
+        g2.nodes.push(mk_node("e28", "text", "290", None));
+        assert!(eval_dom_watch_predicate(&spec_chg, &g2, Some(&g1)).is_some());
+
+        // 4. watch_text: chat reply triggers exact moment new message arrives after our last text
+        let mut chat1 = UiSnapshot::default();
+        chat1
+            .nodes
+            .push(mk_node("e10", "text", "Hey what's up", None));
+        let spec_chat = parse_dom_watch_spec(
+            &serde_json::json!({"watch_text": "Hey what's up"}),
+            Some(&chat1),
+        )
+        .unwrap();
+        assert!(eval_dom_watch_predicate(&spec_chat, &chat1, Some(&chat1)).is_none());
+        let mut chat2 = chat1.clone();
+        chat2
+            .nodes
+            .push(mk_node("e11", "text", "Yo not much, you?", None));
+        let hit = eval_dom_watch_predicate(&spec_chat, &chat2, Some(&chat1)).unwrap();
+        assert!(hit.contains("Yo not much, you?"));
+
+        // 5. Word-boundary guard: wait_gone "RARE" MUST NOT be blocked by "▼ rarer answers sink deeper ▼"!
+        let mut r_snap = UiSnapshot::default();
+        r_snap.nodes.push(mk_node(
+            "e22",
+            "text",
+            "▼ rarer answers sink deeper ▼",
+            None,
+        ));
+        let spec_rare = parse_dom_watch_spec(
+            &serde_json::json!({"wait_gone": "RARE"}),
+            Some(&r_snap),
+        )
+        .unwrap();
+        assert!(eval_dom_watch_predicate(&spec_rare, &r_snap, Some(&r_snap)).is_some());
+
+        // 6. Multi-target pipe/array wait_for ("DESCEND|SURFACE")
+        let mut sf_snap = UiSnapshot::default();
+        sf_snap.nodes.push(mk_node("e34", "btn", "SURFACE ▲", None));
+        let spec_multi = parse_dom_watch_spec(
+            &serde_json::json!({"wait_for": "DESCEND|SURFACE"}),
+            Some(&s1),
+        )
+        .unwrap();
+        assert!(eval_dom_watch_predicate(&spec_multi, &sf_snap, Some(&s1)).is_some());
+    }
+}
