@@ -63,3 +63,17 @@ plate = { package = "anya-plate", path = "modules/plate" }
 platen = { package = "anya-platen", path = "modules/platen" }
 fountain = { package = "anya-fountain", path = "modules/fountain" }
 ink = { package = "anya-ink", path = "modules/ink" }
+press = { package = "anya-press", path = "modules/press" }
+forme = { package = "anya-forme", path = "modules/forme" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.desktop]
+inherits = "release"
+lto = false
+codegen-units = 16
+opt-level = 2
