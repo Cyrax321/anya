@@ -24,3 +24,11 @@ The local configuration uses Q4_K_M weights, a 4,096-token context and structure
 
 ## Online planning
 
+**Online · ChatGPT** uses your existing Codex sign-in. Other options include Claude Code, Antigravity, OpenCode, Cursor, Kiro, Pi, Grok, Anthropic and Gemini. CLI connections require the matching executable and sign-in. Availability depends on your account. OpenCode still needs an end-to-end test.
+
+An online planner can receive the words you say, typed requests, accessible controls and screen content. Review the visible windows before starting a task. The provider’s usage limits and fees apply.
+
+## Custom connections
+
+Anya has OpenAI-compatible presets for Ollama, LM Studio, llama.cpp, MLX, Jan, OpenRouter, Groq, DeepSeek, Mistral, Together AI and xAI.
+
