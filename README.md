@@ -8,7 +8,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Cyrax321/anya/releases/latest/download/Anya-0.2.0-macOS-arm64.dmg"><strong>Download DMG for Mac (Apple Silicon · 13 MB app)</strong></a> &nbsp; · &nbsp;
+  <a href="https://github.com/Cyrax321/anya/releases/latest/download/Anya-0.2.0-macOS-arm64.dmg"><strong>Download DMG for Mac (Apple Silicon)</strong></a> &nbsp; · &nbsp;
   <a href="docs/media/kawaii-anya.wav">Hear Anya (4s)</a> &nbsp; · &nbsp;
   <a href="docs/setup.md">Choose a model</a> &nbsp; · &nbsp;
   <a href="#build">Build</a>
@@ -77,3 +77,16 @@ Double-click Anya, type **“Open Calculator, clear it and multiply 21 by 2”**
 
 **Stop stays in effect after a restart.** Click Play to listen again. Turn on Reduce Motion in macOS to disable cursor glides and character animation.
 
+## Build
+
+Install the Xcode Command Line Tools, Rust 1.101.0, Python 3 and uv. Run these commands from the repository root.
+
+```sh
+./tools/fetch-speech-model
+./tools/build-mac
+./tools/package-dmg
+```
+
+The scripts verify the speech weights, build `dist/Anya.app` and create a DMG with a source archive and a separate SHA-256 checksum in `dist/`. Your installed copy stays in place.
+
+[AGPL-3.0-only](LICENSE) · [Notices](NOTICE)
