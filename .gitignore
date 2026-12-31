@@ -5,3 +5,10 @@
 __pycache__/
 .venv/
 .env
+/BLUEPRINT.md
+/CONTRIBUTING.md
+/DEVELOPMENT.md
+/HISTORY.md
+/VOICE-MODELS.md
+/VOICE-SEARCH.md
+/verification/
