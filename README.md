@@ -24,3 +24,28 @@ Anya is written in Rust as a native desktop assistant for Mac. Everything ChatGP
 
 ## From a sketch to a bouncing bunny
 
+> Anya, open three tabs for the docs, the drawing and the preview. Draw a bunny, make it hop with CSS, then show me the result.
+
+<img src="docs/media/bunny-studio.png" width="100%" alt="Six manga panels follow Anya as she opens browser tabs, sketches a bunny, writes keyframes and previews the hop." />
+
+*An illustrated workflow. Results depend on the model and the apps you use.*
+
+<details>
+<summary><strong>See the bunny hop and try the CSS</strong></summary>
+
+<p align="center"><img src="docs/media/hop.svg" width="360" alt="A little ink bunny hopping in place. The bunny rests when Reduce Motion is on." /></p>
+
+Apply this class to an image or an SVG group. [Open the complete example](docs/media/hop.svg).
+
+```css
+.bunny { animation: hop 1.4s ease-in-out infinite; }
+@keyframes hop {
+  0%, 60%, 100% { transform: translateY(0); }
+  30% { transform: translateY(-24px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .bunny { animation: none; }
+}
+```
+
+</details>
