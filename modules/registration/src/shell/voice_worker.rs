@@ -110,3 +110,116 @@ impl LocalSpeech {
                                 state.level = 0.0;
                             }
                             if state.listening {
+                                state.error = None;
+                            }
+                        }
+                        "speaking" => {
+                            state.speaking = event["value"].as_bool().unwrap_or(false);
+                            if let Some(text) = event["text"].as_str() {
+                                state.spoken_text = text.into();
+                            }
+                        }
+                        "level" if state.listening => {
+                            state.level = event["rms"].as_f64().unwrap_or(0.0)
+                        }
+                        "error" => {
+                            state.error = event["message"].as_str().map(str::to_owned)
+                        }
+                        "interrupted" => state.speaking = false,
+                        "transcript"
+                            if state.listening
+                                && event["session"].as_u64() == Some(state.session) =>
+                        {
+                            if let Some(text) = event["text"]
+                                .as_str()
+                                .filter(|text| !text.trim().is_empty())
+                            {
+                                state.transcript = text.into();
+                                hub.send(
+                                    SteerEvent::voice_final(
+                                        text,
+                                        text.split_whitespace().count(),
+                                    )
+                                    .in_session(state.session),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut state = state.write();
+                state.ready = false;
+                state.listening = false;
+                state.speaking = false;
+            })?;
+        Ok(())
+    }
+
+    pub fn send(&self, command: Value) -> Result<()> {
+        self.ensure_started()?;
+        let mut process = self.process.lock();
+        let active = process.as_mut().context("Local speech disconnected")?;
+        serde_json::to_writer(&mut active.input, &command)?;
+        active.input.write_all(b"\n")?;
+        active.input.flush()?;
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> SpeechState {
+        self.state.read().clone()
+    }
+
+    pub fn listen(&self) -> Result<()> {
+        let session = {
+            let mut state = self.state.write();
+            state.session += 1;
+            state.session
+        };
+        self.send(json!({"action":"listen","value":true,"session":session}))
+    }
+
+    pub fn accepts(&self, turn: &SteerEvent) -> bool {
+        let state = self.state.read();
+        state.listening && turn.session == Some(state.session)
+    }
+
+    pub fn cancel_playback(&self) {
+        if self.process.lock().is_some() {
+            let _ = self.send(json!({"action":"cancel"}));
+        }
+    }
+
+    pub fn stop(&self) {
+        {
+            let mut state = self.state.write();
+            state.session += 1;
+            state.listening = false;
+            state.level = 0.0;
+            state.transcript.clear();
+        }
+        if self.process.lock().is_some() {
+            let _ = self.send(json!({"action":"stop"}));
+        }
+    }
+
+    pub fn shutdown(&self) {
+        if let Some(mut active) = self.process.lock().take() {
+            let _ = active.input.write_all(b"{\"action\":\"quit\"}\n");
+            let _ = active.input.flush();
+            let _ = active.child.kill();
+            let _ = active.child.wait();
+        }
+    }
+}
+
+#[test]
+fn stop_rejects_queued_voice_even_after_resume() {
+    let voice = LocalSpeech::new(SteeringHub::new());
+    voice.state.write().listening = true;
+    let old = SteerEvent::voice_final("old request", 2).in_session(0);
+    assert!(voice.accepts(&old));
+    voice.stop();
+    assert!(!voice.accepts(&old));
+    voice.state.write().listening = true;
+    assert!(!voice.accepts(&old));
+}
