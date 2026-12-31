@@ -78,3 +78,84 @@ class VoiceStyleTests(unittest.TestCase):
 
         async def render():
             return [rate async for _, rate in self.speech.synthesize("Hello!")]
+
+        engine = self.speech.tts = Engine()
+        self.speech.speed = .91
+        self.assertEqual(asyncio.run(render()), [round(24000 * KAWAII_PITCH)])
+        self.assertAlmostEqual(engine.options["speed"] * KAWAII_PITCH, .91)
+        np.testing.assert_allclose(engine.options["voice"], [.45 + .43 * 2])
+        self.speech.voice = "af_heart"
+        self.assertEqual(asyncio.run(render()), [24000])
+        self.assertEqual(engine.options["voice"], "af_heart")
+        self.assertEqual(engine.options["speed"], .91)
+
+
+class StopTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.speech = Speech(Path(temp.name) / "models")
+        self.speech.stt = object()
+        for target in ("worker.sd.stop", "worker.emit"):
+            mock = patch(target)
+            self.addCleanup(mock.stop)
+            self.events = mock.start()
+
+    def test_close_stream_and_resume(self):
+        s = self.speech
+        opened, closed = threading.Event(), threading.Event()
+        with patch("worker.sd.InputStream") as device:
+            device.return_value.__enter__.side_effect = opened.set
+            device.return_value.__exit__.side_effect = lambda *_: closed.set()
+            thread = threading.Thread(target=s.run, daemon=True)
+            thread.start()
+            try:
+                for _ in range(2):
+                    opened.clear()
+                    closed.clear()
+                    s.submit({"action": "listen", "value": True})
+                    self.assertTrue(opened.wait(1))
+                    s.submit({"action": "stop"})
+                    self.assertTrue(closed.wait(1))
+                    self.assertFalse(s.enabled.is_set())
+            finally:
+                s.submit({"action": "quit"})
+                thread.join(1)
+
+    def test_stop_invalidates_queued_and_in_flight_audio(self):
+        s = self.speech
+        s.enabled.set()
+        entered, release = threading.Event(), threading.Event()
+
+        def pending(_):
+            entered.set()
+            release.wait(1)
+            return "old command"
+
+        s.transcribe = pending
+        s.utterances.put((s.session, None))
+        s.utterances.put((s.session, None))
+        thread = threading.Thread(target=s.recognize, daemon=True)
+        thread.start()
+        self.assertTrue(entered.wait(1))
+        s.submit({"action": "stop"})
+        self.assertTrue(s.utterances.empty())
+        s.submit({"action": "listen", "value": True})
+        s.enabled.set()
+        s.closed.set()
+        release.set()
+        thread.join(1)
+        self.assertFalse(any(args[0] == "transcript" for args, _ in self.events.call_args_list))
+
+    def test_cancel_playback_preserves_mic_and_discards_old_reply(self):
+        s = self.speech
+        s.enabled.set()
+        generation = s.generation
+        s.submit({"action": "cancel"})
+        s.speak("stale response", generation)
+        self.assertTrue(s.enabled.is_set())
+        self.assertIsNone(s.tts)
+
+
+if __name__ == "__main__":
+    unittest.main()
