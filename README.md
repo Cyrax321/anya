@@ -10,49 +10,26 @@
 <p align="center">
   <a href="https://github.com/Cyrax321/anya/releases/latest/download/Anya-0.2.0-macOS-arm64.dmg"><strong>Download DMG for Mac (Apple Silicon)</strong></a> &nbsp; · &nbsp;
   <a href="docs/media/kawaii-anya.wav">Hear Anya (4s)</a> &nbsp; · &nbsp;
-  <a href="docs/setup.md">Choose a model</a> &nbsp; · &nbsp;
-  <a href="#build">Build</a>
+  <a href="docs/setup.md">Choose a model</a>
 </p>
 
 ## Why use ChatGPT Skydive when Anya exists?
 
-Anya is an open-source, Rust-native computer-use agent for macOS. Everything ChatGPT Skydive does, Anya does too, with no Pro subscription or cloud lock-in.
+- **Real-time desktop control:** Sees your screen, moves its own cursor, opens apps, clicks controls, and types across macOS.
+- **Interactive and interruptible:** Watch every step live, take over with your mouse or keyboard at any time, or speak to redirect.
+- **Offline or bring your own model:** Runs locally on Apple Silicon (Whisper, Qwen, Kokoro) with no subscription, or connects to Codex, Claude, Gemini, Ollama, and OpenAI-compatible endpoints.
 
-- **Real-time desktop control.** Anya sees your screen via Screen Recording, Accessibility, and Apple Vision OCR, glides her own cursor across windows, opens apps, clicks controls, and types for you.
-- **Interactive and interruptible.** Watch every step live, jump in with your mouse or keyboard at any time (Anya pauses automatically for physical input), or speak to redirect or stop her.
-- **100% offline or bring your own model.** After setup, Whisper listens, Qwen plans, and Kokoro speaks locally with no cloud credits. Or switch to ChatGPT via Codex, Claude, Gemini, Ollama, LM Studio, or any OpenAI-compatible endpoint. Speech stays local; online models only receive screen/text context when selected.
+## Example workflow
 
-## From a sketch to a bouncing bunny
+> *"Open three tabs for the docs, the drawing, and the preview. Draw a bunny, make it hop with CSS, and show me the result."*
 
-> Anya, open three tabs for the docs, the drawing and the preview. Draw a bunny, make it hop with CSS, then show me the result.
+<img src="docs/media/bunny-studio.png" width="100%" alt="Illustrated multi-step macOS workflow showing Anya opening browser tabs, editing code, and previewing the result." />
 
-<img src="docs/media/bunny-studio.png" width="100%" alt="Six manga panels follow Anya as she opens browser tabs, sketches a bunny, writes keyframes and previews the hop." />
-
-*An illustrated workflow. Results depend on the model and the apps you use.*
-
-<details>
-<summary><strong>See the bunny hop and try the CSS</strong></summary>
-
-<p align="center"><img src="docs/media/hop.svg" width="360" alt="A little ink bunny hopping in place. The bunny rests when Reduce Motion is on." /></p>
-
-Apply this class to an image or an SVG group. [Open the complete example](docs/media/hop.svg).
-
-```css
-.bunny { animation: hop 1.4s ease-in-out infinite; }
-@keyframes hop {
-  0%, 60%, 100% { transform: translateY(0); }
-  30% { transform: translateY(-24px); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .bunny { animation: none; }
-}
-```
-
-</details>
+*Multi-step browser and editor workflow. Results vary by model and application.*
 
 ## Install
 
-1. [Download `Anya-0.2.0-macOS-arm64.dmg` directly](https://github.com/Cyrax321/anya/releases/latest/download/Anya-0.2.0-macOS-arm64.dmg) (the native Rust app executable is only 13 MB; you can also verify the download with [`Anya-0.2.0-macOS-arm64.dmg.sha256`](https://github.com/Cyrax321/anya/releases/latest/download/Anya-0.2.0-macOS-arm64.dmg.sha256)), open the DMG, drag **Anya** into **Applications**, and launch it there. If you are building from source, [build the DMG](#build) first.
+1. [Download `Anya-0.2.0-macOS-arm64.dmg`](https://github.com/Cyrax321/anya/releases/latest/download/Anya-0.2.0-macOS-arm64.dmg) ([SHA-256](https://github.com/Cyrax321/anya/releases/latest/download/Anya-0.2.0-macOS-arm64.dmg.sha256)), open the DMG, drag **Anya** into **Applications**, and launch it.
 2. Right-click Anya, open **Settings** and choose **Set up local speech**. Initial setup needs internet access.
 3. For offline use, start Ollama, choose **Set up offline**, then **Local · Offline**. For ChatGPT, sign in to Codex and select **Online · ChatGPT**.
 
@@ -76,17 +53,5 @@ Double-click Anya, type **“Open Calculator, clear it and multiply 21 by 2”**
 | **Stop** | Cancel the task, silence replies, clear queued speech and close the microphone |
 
 **Stop stays in effect after a restart.** Click Play to listen again. Turn on Reduce Motion in macOS to disable cursor glides and character animation.
-
-## Build
-
-Install the Xcode Command Line Tools, Rust 1.101.0, Python 3 and uv. Run these commands from the repository root.
-
-```sh
-./tools/fetch-speech-model
-./tools/build-mac
-./tools/package-dmg
-```
-
-The scripts verify the speech weights, build `dist/Anya.app` and create a DMG with a source archive and a separate SHA-256 checksum in `dist/`. Your installed copy stays in place.
 
 [AGPL-3.0-only](LICENSE) · [Notices](NOTICE)
