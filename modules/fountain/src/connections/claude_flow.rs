@@ -343,3 +343,348 @@ impl WarmClaudeClient {
             proc.shutdown().await;
             let msg = if !done.result_text.trim().is_empty() {
                 done.result_text
+            } else {
+                "Claude returned an error result".into()
+            };
+            return Err(anyhow!("Claude error: {msg}"));
+        }
+
+        proc.turns_sent += 1;
+        if include_sys {
+            proc.last_system_prompt = req.system_prompt.clone();
+        }
+        if proc.is_alive().await {
+            *self.active.lock().await = Some(proc);
+        } else {
+            proc.shutdown().await;
+        }
+
+        Ok(TurnResponse {
+            raw_text: text,
+            thoughts,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn take_or_spawn_active(
+        &self,
+        model: &str,
+        effort: ReasoningEffort,
+        new_session: bool,
+    ) -> Result<LiveClaudeProcess> {
+        let existing = self.active.lock().await.take();
+        if let Some(proc) = existing {
+            if !new_session
+                && proc.model == model
+                && proc.effort == effort
+                && proc.is_alive().await
+            {
+                return Ok(proc);
+            }
+            proc.shutdown().await;
+        }
+
+        let standby = self.standby.lock().await.take();
+        if let Some(proc) = standby {
+            if proc.model == model && proc.effort == effort && proc.is_alive().await {
+                tracing::debug!(
+                    "Using pre-warmed standby Claude stream-json process (0ms spawn!)"
+                );
+                return Ok(proc);
+            }
+            proc.shutdown().await;
+        }
+
+        LiveClaudeProcess::spawn(&self.exe, self.account, model, effort, self.use_env)
+            .await
+    }
+
+    pub async fn cancel_active_turn(&self) {
+        if let Some(proc) = self.active.lock().await.take() {
+            proc.shutdown().await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(proc) = self.active.lock().await.take() {
+            proc.shutdown().await;
+        }
+        if let Some(proc) = self.standby.lock().await.take() {
+            proc.shutdown().await;
+        }
+    }
+}
+
+pub(crate) fn build_claude_stream_args(
+    model: &str,
+    effort: ReasoningEffort,
+) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        "--input-format".into(),
+        "stream-json".into(),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--verbose".into(),
+        "--include-partial-messages".into(),
+        "--tools".into(),
+        "".into(),
+        "--strict-mcp-config".into(),
+        "--disable-slash-commands".into(),
+        "--no-session-persistence".into(),
+        "--system-prompt".into(),
+        CLAUDE_COMPACT_BASE_PROMPT.into(),
+        "--effort".into(),
+        effort.as_str().into(),
+    ];
+    if !model.is_empty() && model != "default" {
+        args.push("--model".into());
+        args.push(model.to_string());
+    }
+    args
+}
+
+pub(crate) fn build_claude_user_message(
+    prompt_text: &str,
+    images: &[ChatImage],
+) -> Value {
+    let mut content = Vec::with_capacity(images.len() + 1);
+    for img in images {
+        content.push(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.mime_type,
+                "data": img.base64_data
+            }
+        }));
+    }
+    content.push(json!({
+        "type": "text",
+        "text": prompt_text
+    }));
+    json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": content
+        }
+    })
+}
+
+enum ClaudeStreamEvent {
+    ThinkingDelta(String),
+    TextDelta(String),
+    AssistantFallback(String),
+    Result { is_error: bool, text: String },
+    Other,
+}
+
+fn parse_claude_stream_line(evt: &Value) -> ClaudeStreamEvent {
+    let etype = evt.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match etype {
+        "stream_event" => {
+            if let Some(delta) = evt.pointer("/event/delta") {
+                let dtype = delta.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if dtype == "thinking_delta" {
+                    if let Some(th) = delta.get("thinking").and_then(|v| v.as_str()) {
+                        if !th.is_empty() {
+                            return ClaudeStreamEvent::ThinkingDelta(th.to_string());
+                        }
+                    }
+                } else if dtype == "text_delta" {
+                    if let Some(tx) = delta.get("text").and_then(|v| v.as_str()) {
+                        if !tx.is_empty() {
+                            return ClaudeStreamEvent::TextDelta(tx.to_string());
+                        }
+                    }
+                }
+            }
+            ClaudeStreamEvent::Other
+        }
+        "assistant" => {
+            let mut out = String::new();
+            if let Some(arr) =
+                evt.pointer("/message/content").and_then(|v| v.as_array())
+            {
+                for block in arr {
+                    if block.get("type").and_then(|v| v.as_str()) == Some("text") {
+                        if let Some(t) = block.get("text").and_then(|v| v.as_str()) {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            }
+            ClaudeStreamEvent::AssistantFallback(out)
+        }
+        "result" => {
+            let is_error = evt
+                .get("is_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || evt.get("subtype").and_then(|v| v.as_str())
+                    == Some("error_during_execution");
+            let text = evt
+                .get("result")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            ClaudeStreamEvent::Result { is_error, text }
+        }
+        _ => ClaudeStreamEvent::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_stream_json_args_and_multimodal_user_messages() {
+        let args =
+            build_claude_stream_args("claude-sonnet-5-6", ReasoningEffort::XHigh);
+        assert!(args.contains(&"--input-format".to_string()));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        assert!(args.contains(&"--disable-slash-commands".to_string()));
+        assert!(args.contains(&"xhigh".to_string()));
+        assert!(args.contains(&"claude-sonnet-5-6".to_string()));
+
+        let msg = build_claude_user_message(
+            "Click Send",
+            &[ChatImage {
+                mime_type: "image/jpeg".into(),
+                base64_data: "abc123".into(),
+            }],
+        );
+        assert_eq!(msg["type"], "user");
+        assert_eq!(msg["message"]["role"], "user");
+        assert_eq!(msg["message"]["content"][0]["type"], "image");
+        assert_eq!(
+            msg["message"]["content"][0]["source"]["media_type"],
+            "image/jpeg"
+        );
+        assert_eq!(msg["message"]["content"][0]["source"]["data"], "abc123");
+        assert_eq!(msg["message"]["content"][1]["type"], "text");
+        assert_eq!(msg["message"]["content"][1]["text"], "Click Send");
+    }
+
+    #[tokio::test]
+    async fn persistent_warm_claude_reuses_process_streams_deltas_and_caches_system_prompt()
+     {
+        // Spawn a mock Python script speaking Claude Code's exact stream-json NDJSON protocol
+        let dir = std::env::temp_dir()
+            .join(format!("anya-mock-claude-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let py_script = dir.join("mock_claude.py");
+        let shim = dir.join(if cfg!(windows) {
+            "mock_claude.cmd"
+        } else {
+            "mock_claude"
+        });
+        std::fs::write(
+            &py_script,
+            r#"import sys, json, os
+turn = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    turn += 1
+    blocks = msg["message"]["content"]
+    has_img = any(b.get("type") == "image" for b in blocks)
+    txt = next((b.get("text", "") for b in blocks if b.get("type") == "text"), "")
+    has_sys = "SYS_CONTRACT" in txt
+    print(json.dumps({"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":f"t{turn}"}}}), flush=True)
+    out = json.dumps({"done": f"pid={os.getpid()} turn={turn} img={has_img} sys={has_sys}"})
+    print(json.dumps({"type":"stream_event","event":{"delta":{"type":"text_delta","text":out}}}), flush=True)
+    print(json.dumps({"type":"result","is_error":False,"result":out}), flush=True)
+"#,
+        )
+        .unwrap();
+        #[cfg(windows)]
+        std::fs::write(
+            &shim,
+            format!("@echo off\r\npython \"{}\" %*\r\n", py_script.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let python = std::process::Command::new("/usr/bin/which")
+                .arg("python3")
+                .output()
+                .unwrap();
+            let python = String::from_utf8(python.stdout).unwrap();
+            std::fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\nexec '{}' '{}' \"$@\"\n",
+                    python.trim(),
+                    py_script.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+
+        let client = WarmClaudeClient::for_test_exe(shim.clone());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        // Turn 1: sends SYS_CONTRACT + image
+        let r1 = client
+            .send_turn(
+                &TurnRequest {
+                    system_prompt: "SYS_CONTRACT".into(),
+                    prompt: "Step 1".into(),
+                    images: vec![ChatImage {
+                        mime_type: "image/jpeg".into(),
+                        base64_data: "AAAA".into(),
+                    }],
+                    model: "claude-sonnet-5-6".into(),
+                    effort: ReasoningEffort::Low,
+                    new_session: true,
+                },
+                Some(tx.clone()),
+            )
+            .await
+            .unwrap();
+        assert!(r1.raw_text.contains("turn=1"), "r1={}", r1.raw_text);
+        assert!(r1.raw_text.contains("img=True"), "r1={}", r1.raw_text);
+        assert!(r1.raw_text.contains("sys=True"), "r1={}", r1.raw_text);
+        assert_eq!(r1.thoughts, "t1");
+
+        // Turn 2: reuses the EXACT SAME warm process (turn=2, same PID!) and skips re-sending SYS_CONTRACT!
+        let r2 = client
+            .send_turn(
+                &TurnRequest {
+                    system_prompt: "SYS_CONTRACT".into(),
+                    prompt: "Step 2".into(),
+                    images: vec![],
+                    model: "claude-sonnet-5-6".into(),
+                    effort: ReasoningEffort::Low,
+                    new_session: false,
+                },
+                Some(tx),
+            )
+            .await
+            .unwrap();
+        assert!(r2.raw_text.contains("turn=2"), "r2={}", r2.raw_text);
+        assert!(r2.raw_text.contains("img=False"), "r2={}", r2.raw_text);
+        assert!(r2.raw_text.contains("sys=False"), "r2={}", r2.raw_text);
+        assert_eq!(r2.thoughts, "t2");
+
+        // Verify live deltas streamed through the channel
+        let mut got_thought = false;
+        while let Ok(d) = rx.try_recv() {
+            if matches!(d, TurnDelta::Thought(_)) {
+                got_thought = true;
+            }
+        }
+        assert!(got_thought);
+
+        client.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
