@@ -1,0 +1,9 @@
+[package]
+name = "anya-forme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "forme"
+path = "src/layout/specimen.rs"
