@@ -13,3 +13,14 @@ Choose **Set up local speech** while connected to the internet. The installer cr
 - **Interruption** is optional. Normally Anya suspends transcription while speaking. Enabling interruption keeps the microphone active so you can cut a reply short. Try headphones first because room noise or the speakers can trigger the detector.
 
 ## Local planning
+
+1. Install and start Ollama on your Mac.
+2. Choose **Set up offline**. This downloads [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B) and creates the `anya-local` alias.
+3. Select **Local · Offline** in Settings, the menu bar or the character menu. Try opening Calculator.
+
+Anya uses only that local alias on loopback port 11434 in this mode. It rejects redirects and cloud models. If Ollama stops, the task fails without switching providers. Websites and other apps you open may still use the network.
+
+The local configuration uses Q4_K_M weights, a 4,096-token context and structured decisions with thinking disabled. The resident model used about 3.2 GB of unified memory on the development M1 Air. In five synthetic tests, warm action decisions took 1.5–2.5 seconds. Those measurements exclude model loading, speech, OCR and desktop interaction. Small models can miss steps, especially on unfamiliar screens.
+
+## Online planning
+
