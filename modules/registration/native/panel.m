@@ -337,3 +337,342 @@ static OSStatus Shortcut(EventHandlerCallRef next, EventRef event, void *context
     alert.messageText = @"Already enabled in System Settings?";
     alert.informativeText = [NSString stringWithFormat:
         @"Relaunch Anya first. If access is still off, macOS may have saved permission for another build. In Privacy & Security, remove the old Anya entry for each affected permission, then use + to add this copy and enable it.\n\n%@", bundle.path];
+    [alert addButtonWithTitle:@"Show in Finder"];
+    [alert addButtonWithTitle:@"Close"];
+    [alert beginSheetModalForWindow:self.settings completionHandler:^(NSModalResponse response) {
+        if (response == NSAlertFirstButtonReturn)
+            [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[bundle]];
+    }];
+}
+
+- (void)relaunchAnya:(id)sender {
+    self.relaunch = YES;
+    [self quit:sender];
+}
+
+- (NSString *)connectionJSON {
+    NSData *data=[NSJSONSerialization dataWithJSONObject:@{
+        @"provider":self.provider.selectedItem.representedObject?:@"codex",
+        @"model":self.model.stringValue?:@"",@"endpoint":self.endpoint.stringValue?:@"",
+        @"key":self.apiKey.stringValue?:@"",@"vision":@(self.visionInput.state==NSControlStateValueOn),
+        @"request":@(self.connectionRequest)} options:0 error:nil];
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+}
+- (void)installLocal:(id)sender { (void)sender; dispatchAction(17,NULL); }
+- (void)localMode:(id)sender { (void)sender; dispatchAction(15,NULL); self.connectionStatus.stringValue=@"Offline mode selected. All model processing stays on this Mac."; }
+- (void)onlineMode:(id)sender { (void)sender; dispatchAction(16,NULL); self.connectionStatus.stringValue=@"Online mode selected. ChatGPT uses your existing sign-in."; }
+- (void)save:(id)sender {
+    (void)sender; self.connectionRequest++;
+    self.connectionStatus.stringValue=@"Saving…";
+    dispatchAction(11,self.connectionJSON.UTF8String);
+}
+- (void)refresh:(id)sender {
+    (void)sender; self.connectionRequest++;
+    self.connectionStatus.stringValue=@"Finding models on this server…";
+    dispatchAction(14,self.connectionJSON.UTF8String);
+}
+- (void)test:(id)sender {
+    (void)sender; self.connectionRequest++;
+    self.connectionStatus.stringValue=@"Waiting for the selected model to reply…";
+    dispatchAction(13,self.connectionJSON.UTF8String);
+}
+- (void)updateConnectionControls {
+    NSString *provider=self.provider.selectedItem.representedObject;
+    BOOL cli=[@[@"codex",@"claude",@"antigravity",@"opencode",@"cursor",@"kiro",@"pi",@"grok"] containsObject:provider];
+    BOOL compatible=!cli && ![@[@"anthropic-byok",@"gemini-byok"] containsObject:provider];
+    BOOL offline=[provider isEqual:@"offline"];
+    self.model.enabled=!offline; self.endpoint.enabled=compatible&&!offline; self.apiKey.enabled=!cli&&!offline;
+    self.refreshModels.enabled=compatible&&!offline; self.testConnection.enabled=YES;
+    self.visionInput.enabled=compatible&&!offline;
+}
+- (void)chooseProvider:(id)sender {
+    (void)sender; self.connectionRequest++;
+    NSString *provider=self.provider.selectedItem.representedObject;
+    NSDictionary *endpoints=@{
+        @"offline":@"http://127.0.0.1:11434/v1",@"ollama":@"http://127.0.0.1:11434/v1",@"lmstudio":@"http://127.0.0.1:1234/v1",
+        @"llamacpp":@"http://127.0.0.1:8080/v1",@"mlx":@"http://127.0.0.1:8080/v1",@"jan":@"http://127.0.0.1:1337/v1",
+        @"openai-byok":@"https://api.openai.com/v1",@"openrouter":@"https://openrouter.ai/api/v1",
+        @"groq":@"https://api.groq.com/openai/v1",@"deepseek":@"https://api.deepseek.com/v1",
+        @"mistral":@"https://api.mistral.ai/v1",@"together":@"https://api.together.xyz/v1",@"xai":@"https://api.x.ai/v1"};
+    NSDictionary *defaults=@{@"codex":@"gpt-6.1-sol",@"claude":@"claude-sonnet-5-6",
+        @"antigravity":@"gemini-helium",@"opencode":@"opencode/big-pickle",@"cursor":@"auto",
+        @"kiro":@"auto",@"pi":@"default",@"grok":@"grok-4.7",
+        @"offline":@"anya-local",@"anthropic-byok":@"claude-sonnet-5-6",@"gemini-byok":@"gemini-2.5-flash"};
+    self.model.stringValue=defaults[provider]?:@"";
+    [self.model removeAllItems];
+    if (defaults[provider]) [self.model addItemWithObjectValue:defaults[provider]];
+    self.endpoint.stringValue=endpoints[provider]?:@"";
+    self.apiKey.stringValue=@"";
+    BOOL local=[@[@"offline",@"ollama",@"lmstudio",@"llamacpp",@"mlx",@"jan"] containsObject:provider];
+    self.visionInput.state=NSControlStateValueOff;
+    self.connectionStatus.stringValue=local?@"No API key needed on this Mac. Start the server, then refresh.":@"Enter credentials, refresh models, test, then save.";
+    [self updateConnectionControls];
+    if (local && ![provider isEqual:@"offline"]) [self refresh:nil];
+    if ([provider isEqual:@"offline"]) [self localMode:nil];
+    if ([@[@"codex",@"claude",@"antigravity",@"opencode",@"cursor",@"kiro",@"pi",@"grok"] containsObject:provider]) [self save:nil];
+}
+- (void)voiceChanged:(id)sender {
+    (void)sender;
+    NSString *voice=self.voiceChoice.selectedItem.representedObject ?: @"anya_kawaii";
+    NSData *json=[NSJSONSerialization dataWithJSONObject:@{@"voice":voice,
+        @"speed":@(self.voiceSpeed.doubleValue),@"interruptible":@(self.interruptible.state==NSControlStateValueOn)}
+        options:0 error:nil];
+    dispatchAction(9,[[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
+}
+- (void)installVoice:(id)sender { (void)sender; dispatchAction(12,NULL); }
+- (void)previewVoice:(id)sender { [self voiceChanged:sender]; dispatchAction(8,NULL); }
+- (NSTextField *)label:(NSString *)text at:(NSRect)frame bold:(BOOL)bold {
+    NSTextField *label=[NSTextField labelWithString:text];
+    label.frame=frame; label.font=Typeface(bold?@"AtkinsonHyperlegible-Bold":@"AtkinsonHyperlegible-Regular",bold?19:13);
+    [self.settings.contentView addSubview:label]; return label;
+}
+- (void)speed:(NSSlider *)slider { dispatchAction(5,slider.stringValue.UTF8String); }
+- (void)showTrace:(id)sender { (void)sender; dispatchAction(6,NULL); }
+- (void)quit:(id)sender { (void)sender; dispatchAction(3,NULL); [NSApp stop:nil]; }
+
+- (void)showSettings:(id)sender {
+    (void)sender;
+    if (!self.settings) {
+        self.settings=[[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,520,710)
+            styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
+        self.settings.releasedWhenClosed=NO; self.settings.title=@"Anya · Settings"; [self.settings center];
+        NSView *content=self.settings.contentView;
+        [self label:@"A voice for Anya" at:NSMakeRect(24,656,472,30) bold:YES];
+        [self label:@"Whisper listens locally. Kokoro speaks locally." at:NSMakeRect(24,629,472,22) bold:NO];
+        self.voiceChoice=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(24,589,210,29) pullsDown:NO];
+        for (NSArray *entry in @[@[@"Kawaii · Anya",@"anya_kawaii"],
+                                 @[@"Sweet · Heart",@"af_heart"],@[@"Soft · Bella",@"af_bella"],
+                                 @[@"Bright · Sky",@"af_sky"],@[@"Gentle · Nicole",@"af_nicole"]]) {
+            [self.voiceChoice addItemWithTitle:entry[0]];
+            self.voiceChoice.lastItem.representedObject=entry[1];
+        }
+        self.voiceChoice.target=self; self.voiceChoice.action=@selector(voiceChanged:);
+        [content addSubview:self.voiceChoice];
+        [content addSubview:[self button:@"Hear Anya" action:@selector(previewVoice:) frame:NSMakeRect(246,587,108,32)]];
+        self.voiceSpeed=[NSSlider sliderWithValue:1.05 minValue:0.8 maxValue:1.25 target:self action:@selector(voiceChanged:)];
+        self.voiceSpeed.frame=NSMakeRect(365,589,130,26);
+        [self.voiceSpeed setAccessibilityLabel:@"Voice speed"];
+        [content addSubview:self.voiceSpeed];
+        self.interruptible=[NSButton checkboxWithTitle:@"Interrupt spoken replies with your voice · headphones" target:self action:@selector(voiceChanged:)];
+        self.interruptible.frame=NSMakeRect(24,551,472,24); [content addSubview:self.interruptible];
+        [content addSubview:[self button:@"Set up local speech" action:@selector(installVoice:) frame:NSMakeRect(310,517,186,28)]];
+        [self label:@"Models & connections" at:NSMakeRect(24,504,472,30) bold:YES];
+        self.provider=[[NSPopUpButton alloc] initWithFrame:NSMakeRect(24,465,211,30) pullsDown:NO];
+        for (NSArray *entry in @[@[@"ChatGPT · Codex",@"codex"],@[@"Claude Code",@"claude"],@[@"Antigravity",@"antigravity"],
+             @[@"OpenCode",@"opencode"],@[@"Cursor",@"cursor"],@[@"Kiro",@"kiro"],@[@"Pi",@"pi"],@[@"Grok",@"grok"],
+             @[@"OpenAI-compatible API",@"openai-byok"],@[@"Local mode · Offline",@"offline"],@[@"Local · Ollama",@"ollama"],
+             @[@"Local · LM Studio",@"lmstudio"],@[@"Local · llama.cpp",@"llamacpp"],
+             @[@"Local · MLX",@"mlx"],@[@"Local · Jan",@"jan"],
+             @[@"OpenRouter",@"openrouter"],@[@"Groq",@"groq"],@[@"DeepSeek",@"deepseek"],
+             @[@"Mistral",@"mistral"],@[@"Together AI",@"together"],@[@"xAI",@"xai"],@[@"Anthropic API",@"anthropic-byok"],@[@"Gemini API",@"gemini-byok"]]) {
+            [self.provider addItemWithTitle:entry[0]]; self.provider.lastItem.representedObject=entry[1];
+        }
+        self.provider.target=self; self.provider.action=@selector(chooseProvider:); [content addSubview:self.provider];
+        self.model=[[NSComboBox alloc] initWithFrame:NSMakeRect(247,465,249,29)];
+        [self.model addItemsWithObjectValues:@[@"gpt-6.1-sol",@"claude-sonnet-5-6",@"gemini-helium",
+            @"opencode/big-pickle",@"opencode/glm-5.3-flash-free",@"auto",@"qwen3:4b"]];
+        self.model.placeholderString=@"Model ID · custom IDs welcome"; [content addSubview:self.model];
+        self.endpoint=[[NSTextField alloc] initWithFrame:NSMakeRect(24,427,472,28)];
+        self.endpoint.placeholderString=@"OpenAI-compatible endpoint · https://…/v1";
+        [content addSubview:self.endpoint];
+        self.apiKey=[[NSSecureTextField alloc] initWithFrame:NSMakeRect(24,389,343,28)];
+        self.apiKey.placeholderString=@"API key · optional for local servers"; [content addSubview:self.apiKey];
+        [content addSubview:[self button:@"Save connection" action:@selector(save:) frame:NSMakeRect(374,387,123,32)]];
+        self.visionInput=[NSButton checkboxWithTitle:@"Use image input · leave off for text models (local OCR)" target:nil action:nil];
+        self.visionInput.frame=NSMakeRect(24,354,472,24); [content addSubview:self.visionInput];
+        self.refreshModels=[self button:@"Refresh models" action:@selector(refresh:) frame:NSMakeRect(24,315,140,30)];
+        self.testConnection=[self button:@"Test model" action:@selector(test:) frame:NSMakeRect(174,315,122,30)];
+        [content addSubview:self.refreshModels]; [content addSubview:self.testConnection];
+        [content addSubview:[self button:@"Set up offline" action:@selector(installLocal:) frame:NSMakeRect(308,315,188,30)]];
+        self.connectionStatus=[self label:@"Choose a connection to get started." at:NSMakeRect(24,277,472,32) bold:NO];
+        self.connectionStatus.lineBreakMode=NSLineBreakByTruncatingTail;
+        [self label:@"Text models read controls and OCR. CLI providers use their existing sign-in." at:NSMakeRect(24,246,472,26) bold:NO];
+        [self label:@"Desktop access" at:NSMakeRect(24,207,260,30) bold:YES];
+        self.accessHelp=[self button:@"Already enabled?" action:@selector(explainAccess:) frame:NSMakeRect(326,207,170,30)];
+        [content addSubview:self.accessHelp];
+        self.permissionStatus=[self label:@"" at:NSMakeRect(24,181,472,22) bold:NO];
+        NSButton *ax=[self button:@"Accessibility…" action:@selector(permissions:) frame:NSMakeRect(24,143,145,31)];
+        ax.tag=1; [content addSubview:ax];
+        [content addSubview:[self button:@"Screen Recording…" action:@selector(permissions:) frame:NSMakeRect(178,143,165,31)]];
+        self.relaunchButton=[self button:@"Relaunch Anya" action:@selector(relaunchAnya:) frame:NSMakeRect(352,143,144,31)];
+        [content addSubview:self.relaunchButton];
+        [self label:@"Cursor glide" at:NSMakeRect(24,102,120,24) bold:NO];
+        NSSlider *speed=[NSSlider sliderWithValue:180 minValue:35 maxValue:450 target:self action:@selector(speed:)];
+        speed.frame=NSMakeRect(148,104,345,24); [speed setAccessibilityLabel:@"Mouse glide duration"];
+        speed.continuous=NO; self.glide=speed; [content addSubview:speed];
+        self.message=[self label:@"" at:NSMakeRect(24,59,472,25) bold:NO];
+        self.message.lineBreakMode=NSLineBreakByTruncatingTail;
+        [content addSubview:[self button:@"Task trace" action:@selector(showTrace:) frame:NSMakeRect(24,18,108,30)]];
+        [content addSubview:[self button:@"Local · Offline" action:@selector(localMode:) frame:NSMakeRect(148,18,155,30)]];
+        [content addSubview:[self button:@"Online · ChatGPT" action:@selector(onlineMode:) frame:NSMakeRect(310,18,186,30)]];
+        NSString *preferences=[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/Anya/voice/preferences.json"];
+        NSData *saved=[NSData dataWithContentsOfFile:preferences];
+        NSDictionary *voice=saved ? [NSJSONSerialization JSONObjectWithData:saved options:0 error:nil] : nil;
+        if (voice) {
+            NSString *selected = voice[@"voice"] ?: @"af_heart";
+            if ([selected isEqual:@"af_heart"] && (!voice[@"kawaii"] || [voice[@"kawaii"] boolValue]))
+                selected = @"anya_kawaii";
+            for (NSMenuItem *item in self.voiceChoice.itemArray)
+                if ([item.representedObject isEqual:selected]) { [self.voiceChoice selectItem:item]; break; }
+            if (voice[@"speed"]) self.voiceSpeed.doubleValue=[voice[@"speed"] doubleValue];
+            self.interruptible.state=[voice[@"interruptible"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+        }
+        dispatchAction(7,NULL);
+        [self updateConnectionControls];
+    }
+    [NSApp activate]; [self.settings makeKeyAndOrderFront:nil];
+}
+
+@end
+
+static PanelController *controller;
+
+bool registration_run(Action action, const char *product) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        dispatchAction = action;
+        controller = [PanelController new];
+        controller.product = @(product);
+        [controller start];
+        [NSApp run];
+        if (controller.shortcut) UnregisterEventHotKey(controller.shortcut);
+        if (controller.shortcutHandler) RemoveEventHandler(controller.shortcutHandler);
+        if (controller.escapeMonitor) [NSEvent removeMonitor:controller.escapeMonitor];
+        BOOL relaunch = controller.relaunch;
+        controller = nil;
+        return relaunch;
+    }
+}
+
+void registration_state(const char *label, const char *note, double amplitude, bool recording, uint64_t seconds, int permission) {
+    @autoreleasepool {
+        NSString *state = @(label), *message = @(note);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!controller) return;
+            BOOL redraw = recording || [state isEqual:@"Speaking"] ||
+                controller.view.recording != recording || ![controller.view.status isEqual:state];
+            controller.view.status = state;
+            controller.view.toolTip = message;
+            [controller.view setAccessibilityLabel:[state stringByAppendingFormat:@" · %@",message]];
+            controller.view.amplitude = amplitude;
+            controller.view.recording = recording;
+            if (redraw) controller.view.needsDisplay = YES;
+            controller.taskActive=[@[@"Working",@"Thinking",@"Paused for you"] containsObject:state] || [state hasPrefix:@"Review"];
+            BOOL canStop = recording || controller.taskActive || [state isEqual:@"Speaking"];
+            SEL action = canStop ? @selector(stop:) : @selector(toggleMic:);
+            if (controller.mic.action != action || !controller.mic.toolTip) {
+                NSString *hint = canStop ? @"Stop task, speech and microphone" : @"Resume listening";
+                controller.mic.image=[NSImage imageWithSystemSymbolName:canStop?@"stop.circle.fill":@"play.circle.fill"
+                    accessibilityDescription:hint];
+                controller.mic.toolTip = hint;
+                controller.mic.action = action;
+            }
+            controller.voiceError=[message containsString:@"Allow "] || [message localizedCaseInsensitiveContainsString:@"error"] || [message localizedCaseInsensitiveContainsString:@"failed"] || [message containsString:@"timed out"] || [message hasPrefix:@"Microphone"] || [message hasPrefix:@"Voice:"] || [message hasPrefix:@"Install local"];
+            if (controller.voiceError) {
+                controller.replyUntil = 0;
+            } else if ([state isEqual:@"Speaking"] && ![NSUserDefaults.standardUserDefaults boolForKey:@"MicrophonePaused"]) {
+                controller.replyUntil=NSProcessInfo.processInfo.systemUptime+8;
+                controller.replyText=message;
+            }
+            BOOL reply=!controller.taskActive && !controller.voiceError && controller.replyUntil>NSProcessInfo.processInfo.systemUptime;
+            controller.statusLabel.stringValue=reply?@"Anya":state;
+
+            controller.statusLabel.toolTip=controller.activeConnection;
+            controller.feedback.stringValue=reply?(controller.replyText?:message):message;
+            if ([state isEqual:@"Thinking"]) controller.feedback.stringValue=[NSString stringWithFormat:@"Waiting for %@…",controller.activeConnection?:@"model"];
+            controller.feedback.toolTip=controller.feedback.stringValue;
+            [controller layoutControls];
+            controller.usage.stringValue = [NSString stringWithFormat:@"%llu:%02llu",seconds/60,seconds%60];
+            controller.message.stringValue = message;
+            controller.accessHelp.hidden = permission == 3;
+            controller.relaunchButton.hidden = permission == 3;
+            controller.relaunchButton.enabled = !controller.taskActive;
+            controller.permissionStatus.stringValue = permission == 3
+                ? @"Desktop access is ready. You can close Settings."
+                : [NSString stringWithFormat:@"Accessibility %@   ·   Screen Recording %@",
+                    permission & 1 ? @"on" : @"off", permission & 2 ? @"on" : @"off"];
+        });
+    }
+}
+
+void registration_profile(const char *provider, const char *model) {
+    @autoreleasepool {
+        NSString *p = @(provider), *m = @(model);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (NSMenuItem *item in controller.provider.itemArray) {
+                if ([item.representedObject isEqual:p]) { [controller.provider selectItem:item]; break; }
+            }
+            controller.model.stringValue = m;
+        });
+    }
+}
+
+void registration_trace(const char *text) {
+    @autoreleasepool {
+        NSString *markdown = @(text);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!controller) return;
+            if (!controller.trace) {
+                controller.trace = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,620,450)
+                    styleMask:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskResizable
+                    backing:NSBackingStoreBuffered defer:NO];
+                controller.trace.releasedWhenClosed = NO;
+                [controller.trace center];
+                controller.trace.title = @"Task trace";
+                NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:controller.trace.contentView.bounds];
+                scroll.autoresizingMask = NSViewWidthSizable|NSViewHeightSizable;
+                scroll.hasVerticalScroller = YES;
+                controller.traceText = [[NSTextView alloc] initWithFrame:scroll.bounds];
+                controller.traceText.editable = NO;
+                controller.traceText.font = Typeface(@"IBMPlexMono-Regular",12);
+                controller.traceText.textContainerInset = NSMakeSize(20,20);
+                scroll.documentView = controller.traceText;
+                [controller.trace.contentView addSubview:scroll];
+            }
+            controller.traceText.string = markdown;
+            [NSApp activate];
+            [controller.trace makeKeyAndOrderFront:nil];
+        });
+    }
+}
+
+void registration_connection(const char *text) {
+    @autoreleasepool {
+        NSData *data=[@(text) dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *profile=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            for (NSMenuItem *item in controller.provider.itemArray)
+                if ([item.representedObject isEqual:profile[@"provider"]]) { [controller.provider selectItem:item]; break; }
+            controller.glide.doubleValue=[profile[@"glide"] doubleValue];
+            controller.model.stringValue=profile[@"model"]?:@"";
+            controller.endpoint.stringValue=profile[@"endpoint"]?:@"";
+            controller.apiKey.stringValue=profile[@"key"]?:@"";
+            controller.visionInput.state=[profile[@"vision"] boolValue]?NSControlStateValueOn:NSControlStateValueOff;
+            [controller updateConnectionControls];
+        });
+    }
+}
+void registration_models(const char *text) {
+    @autoreleasepool {
+        NSData *data=[@(text) dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *result=[NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([result[@"request"] unsignedIntegerValue]!=controller.connectionRequest) return;
+            if (result[@"models"]) {
+                NSString *selected=controller.model.stringValue;
+                [controller.model removeAllItems];
+                for (NSDictionary *model in result[@"models"]) [controller.model addItemWithObjectValue:model[@"id"]];
+                if (!selected.length && controller.model.numberOfItems) selected=[controller.model itemObjectValueAtIndex:0];
+                // Prefer an actually local Ollama model over cloud aliases when no model was selected.
+                if (!controller.model.stringValue.length && [controller.provider.selectedItem.representedObject isEqual:@"ollama"])
+                    for (NSDictionary *model in result[@"models"])
+                        if (![model[@"id"] containsString:@"cloud"]) { selected=model[@"id"]; break; }
+                controller.model.stringValue=selected?:@"";
+            }
+            controller.connectionStatus.stringValue=result[@"message"]?:@"";
+            controller.connectionStatus.toolTip=controller.connectionStatus.stringValue;
+        });
+    }
+}
+
+void registration_active(const char *text) { @autoreleasepool {NSString *value=@(text);dispatch_async(dispatch_get_main_queue(), ^{controller.activeConnection=value;controller.panel.title=[@"Anya · " stringByAppendingString:value];});} }
