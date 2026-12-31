@@ -58,3 +58,22 @@ Apply this class to an image or an SVG group. [Open the complete example](docs/m
 
 This preview uses an ad hoc signature. Apple has not notarized it, so macOS may block it on another Mac.
 
+### Permissions
+
+Under **Desktop access**, enable **Accessibility** for clicks and typing, and **Screen Recording** for reading windows. Choose **Relaunch Anya** if prompted. Anya starts listening when you grant microphone access on first launch.
+
+Already enabled but still stuck? Choose **Already enabled? → Show in Finder**. In **System Settings → Privacy & Security**, replace the affected Anya entry with that exact copy, enable it and relaunch.
+
+## Your first request
+
+Double-click Anya, type **“Open Calculator, clear it and multiply 21 by 2”** and press Return. Watch for **42**.
+
+| Control | What happens |
+| --- | --- |
+| Click or drag Anya | Show controls or move her out of the way |
+| Right-click | Open settings or switch models |
+| ⌥ ⇧ Space | Pause or resume the microphone |
+| **Stop** | Cancel the task, silence replies, clear queued speech and close the microphone |
+
+**Stop stays in effect after a restart.** Click Play to listen again. Turn on Reduce Motion in macOS to disable cursor glides and character animation.
+
