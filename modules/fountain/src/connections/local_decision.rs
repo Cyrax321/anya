@@ -29,3 +29,34 @@ pub fn translate(raw: &str) -> Result<String> {
             ensure!(!d.target.is_empty(), "Missing field ID");
             json!({"id":d.target,"text":d.text})
         }
+        "open_app" => json!({"app":d.target}),
+        "hotkey" => json!({"keys":d.target}),
+        "scroll" => {
+            json!({"direction":d.target,"amount":d.text.parse::<u32>().unwrap_or(4).clamp(1,30)})
+        }
+        "list_files" => json!({"path":d.target,"query":d.text}),
+        "read_file" | "open_path" => json!({"path":d.target}),
+        "clipboard_write" => json!({"text":d.text}),
+        "wait" => json!({"ms":d.text.parse::<u64>().unwrap_or(500).min(10000)}),
+        "inspect" | "clipboard_read" => json!({}),
+        _ => anyhow::bail!("Unsupported local action"),
+    };
+    Ok(json!({"steps":[{"tool":d.action,"args":args}]}).to_string())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decisions_remain_data_and_only_known_tools_execute() {
+        let d = translate(r#"{"action":"type_text","target":"e42","text":"hello"}"#)
+            .unwrap();
+        assert!(d.contains("e42"));
+        assert_eq!(
+            translate(r#"{"action":"reply","target":"","text":"42"}"#).unwrap(),
+            r#"{"done":"42"}"#
+        );
+        assert!(
+            translate(r#"{"action":"shell","target":"","text":"anything"}"#).is_err()
+        );
+    }
+}
