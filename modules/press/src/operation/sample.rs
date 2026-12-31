@@ -308,3 +308,314 @@ fn create_sandbox_window() -> Result<HWND> {
             w!("BUTTON"),
             w!("Enable Turbo"),
             WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                    BS_AUTOCHECKBOX_U32,
+                ),
+            20,
+            74,
+            160,
+            28,
+            hwnd,
+            HMENU(ID_CHK_TURBO as *mut core::ffi::c_void),
+            hinstance,
+            None,
+        )?;
+
+        let _counter = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            w!("Increment Counter"),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            200,
+            72,
+            160,
+            32,
+            hwnd,
+            HMENU(ID_BTN_COUNTER as *mut core::ffi::c_void),
+            hinstance,
+            None,
+        )?;
+
+        let lbl = CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            w!("Status: Ready | Count: 0 | Turbo: OFF"),
+            WS_CHILD | WS_VISIBLE,
+            20,
+            132,
+            410,
+            44,
+            hwnd,
+            HMENU(ID_LBL_STATUS as *mut core::ffi::c_void),
+            hinstance,
+            None,
+        )?;
+
+        *shared_ctrls().lock() = (edit.0 as isize, chk.0 as isize, lbl.0 as isize);
+
+        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+        Ok(hwnd)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TestMode {
+    Sandbox,
+    Live,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestCaseResult {
+    pub name: String,
+    pub mode: TestMode,
+    pub passed: bool,
+    pub steps: usize,
+    pub duration_ms: u64,
+    pub details: String,
+    pub run_id: Option<String>,
+}
+
+/// Runs deterministic UIA + executor tests directly against the out-of-process Win32 Sandbox Window.
+pub async fn run_sandbox_deterministic_tests(
+    harness: &AgentHarness,
+    cfg: &AppConfig,
+) -> Vec<TestCaseResult> {
+    let mut results = Vec::new();
+    let started = Instant::now();
+    let sandbox = match SandboxHandle::spawn() {
+        Ok(s) => s,
+        Err(e) => {
+            results.push(TestCaseResult {
+                name: "Sandbox Window Spawn".into(),
+                mode: TestMode::Sandbox,
+                passed: false,
+                steps: 0,
+                duration_ms: 0,
+                details: format!("{e:#}"),
+                run_id: None,
+            });
+            return results;
+        }
+    };
+
+    let _ = harness.executor.focus_hwnd(sandbox.hwnd);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let snap = harness.executor.uia.snapshot_window(sandbox.hwnd, 40).await;
+    let Ok(snap) = snap else {
+        sandbox.close();
+        results.push(TestCaseResult {
+            name: "Sandbox UIA Snapshot".into(),
+            mode: TestMode::Sandbox,
+            passed: false,
+            steps: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+            details: "Failed to capture UIA snapshot of sandbox window".into(),
+            run_id: None,
+        });
+        return results;
+    };
+
+    let has_submit = snap.find_node(None, Some("Submit Query")).is_some();
+    let has_turbo = snap.find_node(None, Some("Enable Turbo")).is_some();
+    let has_counter = snap.find_node(None, Some("Increment Counter")).is_some();
+    let edit_id = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == "edit")
+        .map(|n| n.id.clone());
+
+    results.push(TestCaseResult {
+        name: "Sandbox UIA Tree Discovery".into(),
+        mode: TestMode::Sandbox,
+        passed: has_submit && has_turbo && has_counter && edit_id.is_some(),
+        steps: 1,
+        duration_ms: snap.captured_ms,
+        details: format!(
+            "Found {} nodes (submit={}, turbo={}, counter={}, edit={:?})",
+            snap.nodes.len(),
+            has_submit,
+            has_turbo,
+            has_counter,
+            edit_id
+        ),
+        run_id: None,
+    });
+
+    // Test direct UIA typing, clicking, toggling, and incrementing
+    let t2 = Instant::now();
+    let mut current_snap = snap;
+    if let Some(eid) = edit_id {
+        if let Ok(r) = harness
+            .executor
+            .execute(
+                "type_text",
+                &serde_json::json!({ "id": eid, "text": "Anya Fast", "clear": true }),
+                Some(&current_snap),
+                cfg,
+            )
+            .await
+        {
+            if let Some(ns) = r.new_snapshot {
+                current_snap = ns;
+            }
+        }
+    }
+    let _ = harness
+        .executor
+        .execute(
+            "click",
+            &serde_json::json!({ "name": "Submit Query" }),
+            Some(&current_snap),
+            cfg,
+        )
+        .await;
+    let _ = harness
+        .executor
+        .execute(
+            "toggle",
+            &serde_json::json!({ "name": "Enable Turbo" }),
+            Some(&current_snap),
+            cfg,
+        )
+        .await;
+    let _ = harness
+        .executor
+        .execute(
+            "click",
+            &serde_json::json!({ "name": "Increment Counter" }),
+            Some(&current_snap),
+            cfg,
+        )
+        .await;
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let st = sandbox.state();
+    let passed =
+        st.submitted_text == "Anya Fast" && st.turbo_enabled && st.counter >= 1;
+    results.push(TestCaseResult {
+        name: "Sandbox Native UIA Execution (Type + Submit + Toggle + Click)".into(),
+        mode: TestMode::Sandbox,
+        passed,
+        steps: 4,
+        duration_ms: t2.elapsed().as_millis() as u64,
+        details: st.status_label,
+        run_id: None,
+    });
+
+    // Exercise the fallback directly, without a UIA ID. Verify the actual button
+    // received it and observe the cursor without moving it, even to restore it.
+    let pointer = || {
+        let mut point = windows::Win32::Foundation::POINT::default();
+        unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point).ok()?;
+        }
+        Some((point.x, point.y))
+    };
+    let begin = Instant::now();
+    let before = pointer();
+    let pressed = current_snap
+        .find_node(None, Some("Increment Counter"))
+        .is_some_and(|n| {
+            let (x, y) = n.center();
+            platen::mouse_click(sandbox.hwnd, x, y, false, false).is_ok()
+        });
+    while pressed
+        && begin.elapsed() < Duration::from_millis(350)
+        && sandbox.state().counter <= st.counter
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let after = pointer();
+    let clicked = sandbox.state().counter == st.counter + 1;
+    let stationary = before.is_some() && before == after;
+    results.push(TestCaseResult {
+        name: "Targeted click without moving the Windows pointer".into(),
+        mode: TestMode::Sandbox,
+        passed: pressed && clicked && stationary,
+        steps: 1,
+        duration_ms: begin.elapsed().as_millis() as u64,
+        details: format!(
+            "Counter advanced: {clicked}. Pointer unchanged: {stationary}."
+        ),
+        run_id: None,
+    });
+    sandbox.close();
+    results
+}
+
+/// Runs an end-to-end LLM-driven test case in either Sandbox or Live Desktop mode.
+pub async fn run_test_case(
+    harness: &AgentHarness,
+    cfg: &AppConfig,
+    name: impl Into<String>,
+    goal: impl Into<String>,
+    mode: TestMode,
+) -> TestCaseResult {
+    let name = name.into();
+    let goal = goal.into();
+    let started = Instant::now();
+
+    let sandbox = if mode == TestMode::Sandbox {
+        SandboxHandle::spawn().ok()
+    } else {
+        None
+    };
+    if mode == TestMode::Sandbox && sandbox.is_none() {
+        return TestCaseResult {
+            name,
+            mode,
+            passed: false,
+            steps: 0,
+            duration_ms: started.elapsed().as_millis() as u64,
+            details: "Could not open the sandbox. Desktop left untouched.".into(),
+            run_id: None,
+        };
+    }
+    let pinned = sandbox.as_ref().map(|s| s.hwnd);
+
+    let outcome = harness.run_task(&goal, cfg.clone(), pinned).await;
+
+    let mut passed = false;
+    let details;
+    let mut steps = 0;
+    let mut run_id = None;
+
+    match outcome {
+        Ok(out) => {
+            steps = out.steps_taken;
+            run_id = Some(out.run_id);
+            if let Some(ref sb) = sandbox {
+                let st = sb.state();
+                passed = out.success
+                    && (!st.submitted_text.is_empty()
+                        || st.counter > 0
+                        || st.turbo_enabled);
+                details =
+                    format!("Agent: {} | Sandbox: {}", out.summary, st.status_label);
+            } else {
+                passed = out.success;
+                details = out.summary;
+            }
+        }
+        Err(e) => {
+            details = format!("Error: {e:#}");
+        }
+    }
+
+    if let Some(sb) = sandbox {
+        sb.close();
+    }
+
+    TestCaseResult {
+        name,
+        mode,
+        passed,
+        steps,
+        duration_ms: started.elapsed().as_millis() as u64,
+        details,
+        run_id,
+    }
+}
