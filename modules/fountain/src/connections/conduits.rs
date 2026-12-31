@@ -321,3 +321,326 @@ pub async fn run_cli_turn_with_opts(
     };
 
     // Propagate the timeout before waiting. A stalled CLI used to keep the
+    // notch running indefinitely even after the response deadline expired.
+    read_res.context("Provider took more than 45 seconds to respond")??;
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .context("Provider did not close after returning its response")??;
+    anyhow::ensure!(
+        status.success() || !raw_text.trim().is_empty(),
+        "{} exited with {status}. Check sign-in under Settings → Providers.",
+        kind.short_name()
+    );
+    Ok(TurnResponse {
+        raw_text,
+        thoughts,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Direct BYOK HTTP client (OpenAI, Anthropic, Gemini REST APIs).
+pub async fn run_byok_turn(
+    kind: &ProviderKind,
+    byok: &ByokConfig,
+    req: &TurnRequest,
+) -> Result<TurnResponse> {
+    let started = Instant::now();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
+
+    let raw_text = match kind {
+        ProviderKind::OpenAiByok => {
+            let mut user_parts = vec![json!({ "type": "text", "text": req.prompt })];
+            for img in req.images.iter().filter(|_| byok.openai_vision) {
+                user_parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{};base64,{}", img.mime_type, img.base64_data) }
+                }));
+            }
+            let body = json!({
+                "model": req.model,
+                "messages": [
+                    { "role": "system", "content": req.system_prompt },
+                    { "role": "user", "content": user_parts }
+                ],
+                "temperature": 0.1
+            });
+            let response = crate::compatible::request(
+                &http,
+                byok,
+                reqwest::Method::POST,
+                "chat/completions",
+            )?
+            .json(&body)
+            .send()
+            .await?;
+            let resp: Value = crate::compatible::response_ok(response)
+                .await?
+                .json()
+                .await?;
+            resp.pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        }
+        ProviderKind::AnthropicByok => {
+            if byok.anthropic_api_key.trim().is_empty() {
+                return Err(anyhow!("Anthropic API key is empty — set it in Settings"));
+            }
+            let base = if byok.anthropic_base_url.trim().is_empty() {
+                "https://api.anthropic.com"
+            } else {
+                byok.anthropic_base_url.trim_end_matches('/')
+            };
+            let endpoint = if base.ends_with("/v1") {
+                format!("{}/messages", base)
+            } else {
+                format!("{}/v1/messages", base)
+            };
+            let mut content = vec![json!({ "type": "text", "text": req.prompt })];
+            for img in &req.images {
+                content.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": img.mime_type,
+                        "data": img.base64_data
+                    }
+                }));
+            }
+            let body = json!({
+                "model": req.model,
+                "max_tokens": 1024,
+                "system": req.system_prompt,
+                "messages": [{ "role": "user", "content": content }]
+            });
+            let resp: Value = http
+                .post(endpoint)
+                .header("x-api-key", byok.anthropic_api_key.trim())
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            resp.pointer("/content/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        }
+        ProviderKind::GeminiByok => {
+            if byok.gemini_api_key.trim().is_empty() {
+                return Err(anyhow!("Gemini API key is empty — set it in Settings"));
+            }
+            let base = if byok.gemini_base_url.trim().is_empty() {
+                "https://generativelanguage.googleapis.com"
+            } else {
+                byok.gemini_base_url.trim_end_matches('/')
+            };
+            let mut parts = vec![json!({ "text": req.prompt })];
+            for img in &req.images {
+                parts.push(json!({
+                    "inline_data": {
+                        "mime_type": img.mime_type,
+                        "data": img.base64_data
+                    }
+                }));
+            }
+            let body = json!({
+                "system_instruction": { "parts": [{ "text": req.system_prompt }] },
+                "contents": [{ "role": "user", "parts": parts }],
+                "generationConfig": { "temperature": 0.1 }
+            });
+            let url = format!(
+                "{}/v1beta/models/{}:generateContent?key={}",
+                base,
+                req.model,
+                byok.gemini_api_key.trim()
+            );
+            let resp: Value = http
+                .post(url)
+                .json(&body)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            resp.pointer("/candidates/0/content/parts/0/text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        }
+        _ => return Err(anyhow!("not a BYOK provider")),
+    };
+
+    Ok(TurnResponse {
+        raw_text,
+        thoughts: String::new(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// Validates a BYOK API key & optional custom Base URL live, returning latency and model info.
+pub async fn test_byok_connection(
+    kind: &ProviderKind,
+    byok: &ByokConfig,
+    model: &str,
+) -> Result<String> {
+    let started = Instant::now();
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()?;
+
+    match kind {
+        ProviderKind::OpenAiByok => {
+            let base = crate::compatible::compatible_base(&byok.openai_base_url)?;
+            let resp = crate::compatible::request(
+                &http,
+                byok,
+                reqwest::Method::GET,
+                "models",
+            )?
+            .send()
+            .await
+            .with_context(|| {
+                format!(
+                    "Cannot reach {base}. Start the local model server, then try again."
+                )
+            })?;
+            let status = resp.status();
+            if status.is_success() {
+                let json: Value = resp.json().await.unwrap_or(Value::Null);
+                let count = json
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .map_or(0, |a| a.len());
+                return Ok(format!(
+                    "Connected · {}ms ({} models visible)",
+                    started.elapsed().as_millis(),
+                    count
+                ));
+            }
+            // Some OpenAI-compatible gateways disable GET /models; fallback to a 1-token ping
+            if status.as_u16() == 404 || status.as_u16() == 405 {
+                let ping_model = if model.trim().is_empty() {
+                    "gpt-4.1-mini"
+                } else {
+                    model.trim()
+                };
+                let r2 = crate::compatible::request(
+                    &http,
+                    byok,
+                    reqwest::Method::POST,
+                    "chat/completions",
+                )?
+                .json(&json!({
+                    "model": ping_model,
+                    "max_tokens": 1,
+                    "messages": [{ "role": "user", "content": "ok" }]
+                }))
+                .send()
+                .await?;
+                if r2.status().is_success() {
+                    return Ok(format!(
+                        "Connected · {}ms ({})",
+                        started.elapsed().as_millis(),
+                        ping_model
+                    ));
+                }
+                let st2 = r2.status();
+                let txt2 = r2.text().await.unwrap_or_default();
+                return Err(anyhow!(
+                    "HTTP {} · {}",
+                    st2.as_u16(),
+                    txt2.chars().take(120).collect::<String>()
+                ));
+            }
+            let body = resp.text().await.unwrap_or_default();
+            Err(anyhow!(
+                "HTTP {} · {}",
+                status.as_u16(),
+                body.chars().take(120).collect::<String>()
+            ))
+        }
+        ProviderKind::AnthropicByok => {
+            let key = byok.anthropic_api_key.trim();
+            if key.is_empty() {
+                return Err(anyhow!("Enter an Anthropic API key first"));
+            }
+            let base = if byok.anthropic_base_url.trim().is_empty() {
+                "https://api.anthropic.com"
+            } else {
+                byok.anthropic_base_url.trim_end_matches('/')
+            };
+            let url = if base.ends_with("/v1") {
+                format!("{}/models", base)
+            } else {
+                format!("{}/v1/models", base)
+            };
+            let resp = http
+                .get(&url)
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+                .send()
+                .await
+                .with_context(|| format!("Failed to reach {}", url))?;
+            let status = resp.status();
+            if status.is_success() {
+                let json: Value = resp.json().await.unwrap_or(Value::Null);
+                let count = json
+                    .get("data")
+                    .and_then(|d| d.as_array())
+                    .map_or(0, |a| a.len());
+                return Ok(format!(
+                    "Connected · {}ms ({} models visible)",
+                    started.elapsed().as_millis(),
+                    count
+                ));
+            }
+            let body = resp.text().await.unwrap_or_default();
+            Err(anyhow!(
+                "HTTP {} · {}",
+                status.as_u16(),
+                body.chars().take(120).collect::<String>()
+            ))
+        }
+        ProviderKind::GeminiByok => {
+            let key = byok.gemini_api_key.trim();
+            if key.is_empty() {
+                return Err(anyhow!("Enter a Gemini API key first"));
+            }
+            let base = if byok.gemini_base_url.trim().is_empty() {
+                "https://generativelanguage.googleapis.com"
+            } else {
+                byok.gemini_base_url.trim_end_matches('/')
+            };
+            let url = format!("{}/v1beta/models?key={}", base, key);
+            let resp =
+                http.get(&url).send().await.with_context(|| {
+                    format!("Failed to reach {}/v1beta/models", base)
+                })?;
+            let status = resp.status();
+            if status.is_success() {
+                let json: Value = resp.json().await.unwrap_or(Value::Null);
+                let count = json
+                    .get("models")
+                    .and_then(|d| d.as_array())
+                    .map_or(0, |a| a.len());
+                return Ok(format!(
+                    "Connected · {}ms ({} models visible)",
+                    started.elapsed().as_millis(),
+                    count
+                ));
+            }
+            let body = resp.text().await.unwrap_or_default();
+            Err(anyhow!(
+                "HTTP {} · {}",
+                status.as_u16(),
+                body.chars().take(120).collect::<String>()
+            ))
+        }
+        _ => Err(anyhow!("API test is only for BYOK providers")),
+    }
+}
