@@ -32,3 +32,11 @@ An online planner can receive the words you say, typed requests, accessible cont
 
 Anya has OpenAI-compatible presets for Ollama, LM Studio, llama.cpp, MLX, Jan, OpenRouter, Groq, DeepSeek, Mistral, Together AI and xAI.
 
+1. Choose a preset and enter the server root or its `/v1` endpoint. Loopback servers can work without a key. Check the model name carefully. Ollama also lists remote models.
+2. Choose **Refresh models** and select an installed model or type a model ID. Refreshing the list does not install weights.
+3. Leave **Use image input** off for text models. Anya supplies control IDs and bounds, plus text extracted on the Mac by Apple Vision. OCR boxes are relative to the captured image. A vision model can also interpret icons and artwork when image input is enabled.
+4. Choose **Test model** to request a short reply. A local model can take up to two minutes to start. Click **Save connection** to keep the provider, model, endpoint and image setting together.
+
+API providers including Anthropic and Gemini use the key field. Keys are stored in the local configuration file. Keep it private.
+
+[Ollama API](https://docs.ollama.com/api/openai-compatibility) · [LM Studio API](https://lmstudio.ai/docs/developer/openai-compat) · [OpenRouter setup](https://openrouter.ai/docs/quickstart)
