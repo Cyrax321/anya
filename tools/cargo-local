@@ -1,0 +1,13 @@
+#!/bin/zsh
+set -eu
+cd "${0:A:h:h}"
+if [[ -x .tooling/cargo/bin/cargo ]]; then
+    export CARGO_HOME="$PWD/.tooling/cargo"
+    export RUSTUP_HOME="$PWD/.tooling/rustup"
+    export PATH="$CARGO_HOME/bin:$PATH"
+    export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+fi
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-26.0}"
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+exec cargo "$@"
