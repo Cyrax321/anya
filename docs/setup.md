@@ -1,0 +1,15 @@
+# Setting up Anya
+
+[Back to Anya](../README.md) · [Desktop permissions](../README.md#permissions)
+
+Right-click Anya and open **Settings**. The menu bar has the same shortcut. Changes to the active model apply to new requests and persist across launches.
+
+## Local speech
+
+Choose **Set up local speech** while connected to the internet. The installer creates a private Python environment in `~/Library/Application Support/Anya/`, installs the pinned packages and copies the voice files there. The English recognition model stays in the app bundle. After setup, both speech models work offline.
+
+- **Recognition** uses Whisper Base English with CTranslate2 int8 on the CPU. Allow microphone access to speak. Double-click the character to type instead.
+- **Replies** stream from Kokoro 82M int8 through the Mac audio player. Under **A voice for Anya**, select Kawaii, Sweet, Soft, Bright or Gentle. Adjust the speed and click **Hear Anya**. Kawaii blends three styles. Sweet · Heart restores the earlier voice.
+- **Interruption** is optional. Normally Anya suspends transcription while speaking. Enabling interruption keeps the microphone active so you can cut a reply short. Try headphones first because room noise or the speakers can trigger the detector.
+
+## Local planning
