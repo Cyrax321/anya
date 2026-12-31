@@ -7,3 +7,12 @@ if ! command -v uv >/dev/null; then
     exit 1
 fi
 models="$PWD/dist/voice-models"
+for item in kokoro-v1.0.int8.onnx voices-v1.0.bin whisper-base.en/model.bin; do
+    if [[ ! -s "$models/$item" ]]; then
+        print -u2 "Missing speech model $item. Run ./tools/fetch-speech-model first."
+        exit 1
+    fi
+done
+export CARGO_TARGET_DIR="$PWD/target"
+./tools/cargo-local build --locked --profile desktop --bin anya
+./packaging/bundle-mac.sh "$PWD/target/desktop/anya" "$PWD/dist"
