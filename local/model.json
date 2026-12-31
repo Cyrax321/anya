@@ -1,0 +1,7 @@
+{
+  "model": "qwen3:4b",
+  "alias": "anya-local",
+  "source": "https://huggingface.co/Qwen/Qwen3-4B",
+  "runtime": "Ollama native API, thinking=false, 4096 context",
+  "license": "Apache-2.0"
+}
