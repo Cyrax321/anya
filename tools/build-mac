@@ -1,0 +1,9 @@
+#!/bin/zsh
+set -eu
+cd "${0:A:h:h}"
+export PATH="$PATH:$HOME/.local/bin"
+if ! command -v uv >/dev/null; then
+    print -u2 'Install uv to bundle the voice runtime.'
+    exit 1
+fi
+models="$PWD/dist/voice-models"
