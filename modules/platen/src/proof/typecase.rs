@@ -55,3 +55,61 @@ pub fn fit(text: &str, px: f32, font: Option<&Font>, limit: f32) -> String {
 
 #[test]
 fn bundled_faces_and_tracked_truncation() {
+    for bold in [false, true] {
+        let font = inter(bold).unwrap();
+        let line = fit("Résumé — detailed project notes.pdf", 14., Some(font), 110.);
+        assert!(line.ends_with('…'));
+        assert!(measure_text(&line, 14., Some(font)) <= 110.);
+        assert_eq!(advance(10., 20.), 8.8);
+    }
+}
+
+pub fn draw_text(
+    pixmap: &mut Pixmap,
+    font: &Font,
+    text: &str,
+    px: f32,
+    start_x: i32,
+    baseline_y: i32,
+    rgb: (u8, u8, u8),
+) {
+    let w = pixmap.width() as i32;
+    let h = pixmap.height() as i32;
+    let data = pixmap.data_mut();
+    let mut pen_x = start_x as f32;
+
+    for ch in text.chars() {
+        let (metrics, bitmap) = font.rasterize(ch, px);
+        let gx0 = pen_x.round() as i32 + metrics.xmin;
+        let gy0 = baseline_y - metrics.height as i32 - metrics.ymin;
+
+        for row in 0..metrics.height {
+            let dy = gy0 + row as i32;
+            if dy < 0 || dy >= h {
+                continue;
+            }
+            for col in 0..metrics.width {
+                let dx = gx0 + col as i32;
+                if dx < 0 || dx >= w {
+                    continue;
+                }
+                let cov = bitmap[row * metrics.width + col];
+                if cov == 0 {
+                    continue;
+                }
+                let idx = ((dy * w + dx) * 4) as usize;
+                let sa = cov as f32 / 255.0;
+                let inv = 1.0 - sa;
+                data[idx] =
+                    (rgb.0 as f32 * sa + data[idx] as f32 * inv).min(255.0) as u8;
+                data[idx + 1] =
+                    (rgb.1 as f32 * sa + data[idx + 1] as f32 * inv).min(255.0) as u8;
+                data[idx + 2] =
+                    (rgb.2 as f32 * sa + data[idx + 2] as f32 * inv).min(255.0) as u8;
+                data[idx + 3] =
+                    (sa * 255.0 + data[idx + 3] as f32 * inv).min(255.0) as u8;
+            }
+        }
+        pen_x += advance(metrics.advance_width, px);
+    }
+}
