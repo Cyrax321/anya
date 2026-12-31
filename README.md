@@ -49,3 +49,12 @@ Apply this class to an image or an SVG group. [Open the complete example](docs/m
 ```
 
 </details>
+
+## Install
+
+1. [Download `Anya-0.2.0-macOS-arm64.dmg` directly](https://github.com/Cyrax321/anya/releases/latest/download/Anya-0.2.0-macOS-arm64.dmg) (the native Rust app executable is only 13 MB; you can also verify the download with [`Anya-0.2.0-macOS-arm64.dmg.sha256`](https://github.com/Cyrax321/anya/releases/latest/download/Anya-0.2.0-macOS-arm64.dmg.sha256)), open the DMG, drag **Anya** into **Applications**, and launch it there. If you are building from source, [build the DMG](#build) first.
+2. Right-click Anya, open **Settings** and choose **Set up local speech**. Initial setup needs internet access.
+3. For offline use, start Ollama, choose **Set up offline**, then **Local · Offline**. For ChatGPT, sign in to Codex and select **Online · ChatGPT**.
+
+This preview uses an ad hoc signature. Apple has not notarized it, so macOS may block it on another Mac.
+
