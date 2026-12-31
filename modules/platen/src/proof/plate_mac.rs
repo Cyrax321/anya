@@ -19,3 +19,24 @@ pub(super) fn resolve_scope_bounds(
                 let r = window.rect;
                 return (Some(window.hwnd), r.left, r.top, r.width(), r.height());
             }
+            let (left, top, width, height) = bridge::display_bounds();
+            (None, left, top, width, height)
+        }
+        ScreenshotScope::Screen => {
+            let (left, top, width, height) = bridge::display_bounds();
+            (None, left, top, width, height)
+        }
+    }
+}
+
+pub(crate) fn capture_scaled_bgra(
+    window: Option<isize>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    width: i32,
+    height: i32,
+) -> anyhow::Result<Vec<u8>> {
+    bridge::grab(window, (x, y, w, h), (width, height))
+}
