@@ -164,3 +164,169 @@ class Speech:
                 text = self.transcribe(audio)
                 with self.lock:
                     if self.listening(session) and text:
+                        emit("transcript", text=text, session=self.request_id)
+            except Exception as error:
+                if self.listening(session):
+                    emit("error", message=f"Speech recognition: {error}")
+
+    async def synthesize(self, text):
+        tts = self.load_tts()
+        voice, pitch = self.voice, 1.0
+        if voice == KAWAII:
+            if self.kawaii_style is None:
+                # Keep English pronunciation while blending the speaker styles.
+                bella = tts.get_voice_style("af_bella")
+                heart = tts.get_voice_style("af_heart")
+                if "jf_tebukuro" in tts.get_voices():
+                    self.kawaii_style = 0.45 * bella + 0.12 * heart + 0.43 * tts.get_voice_style("jf_tebukuro")
+                else:
+                    self.kawaii_style = 0.65 * bella + 0.35 * heart
+            voice, pitch = self.kawaii_style, KAWAII_PITCH
+        async for samples, rate in tts.create_stream(
+                text[:1100], voice=voice, speed=self.speed / pitch,
+                lang="en-us", max_phoneme_length=72):
+            yield samples, round(rate * pitch)
+
+    async def play_chunks(self, text, generation):
+        async for samples, rate in self.synthesize(text):
+            with self.lock:
+                if self.cancel.is_set() or generation != self.generation:
+                    break
+                self.status("playing", frames=len(samples), sample_rate=rate)
+                sd.play(samples, rate)
+            await asyncio.to_thread(sd.wait)
+            if self.cancel.is_set():
+                break
+
+    def speak(self, text, generation):
+        with self.lock:
+            if not text.strip() or generation != self.generation:
+                return
+            self.cancel.clear()
+            self.speaking.set()
+        emit("speaking", value=True, text=text)
+        self.status("generating")
+        try:
+            asyncio.run(self.play_chunks(text, generation))
+        except Exception as error:
+            self.status("error", message=str(error))
+            emit("error", message=f"Voice playback: {error}")
+        finally:
+            sd.stop()
+            self.speaking.clear()
+            emit("speaking", value=False)
+            self.status("idle")
+
+    def status(self, state, **details):
+        path = self.root.parent/"speech-status.json"
+        temporary = path.with_suffix(".tmp")
+        try:
+            temporary.write_text(json.dumps({"state":state,"time":time.time(),**details}))
+            temporary.replace(path)
+        except OSError:
+            pass
+
+    def run(self):
+        threading.Thread(target=self.recognize, daemon=True).start()
+        emit("ready")
+        while not self.closed.is_set():
+            command = self.commands.get()
+            try:
+                action = command.get("action")
+                if action == "listen" and command.get("value", True):
+                    if self.mic_thread:
+                        self.mic_thread.join()
+                    with self.lock:
+                        if command["_session"] != self.session:
+                            continue
+                        self.request_id = command.get("session")
+                        self.enabled.set()
+                        self.mic_thread = threading.Thread(target=self.capture, args=(self.session,),
+                                                           name="anya-mic", daemon=True)
+                        self.mic_thread.start()
+                    # Capture immediately while the model loads.
+                    self.load_stt()
+                elif action == "preview":
+                    self.speak(PREVIEW, command["_generation"])
+                elif action == "speak":
+                    self.speak(str(command.get("text", "")), command["_generation"])
+                elif action == "configure":
+                    self.configure(command)
+                elif action == "quit":
+                    self.closed.set()
+            except Exception as error:
+                emit("error", message=str(error))
+
+    def configure(self, command):
+        voice = command.get("voice", KAWAII)
+        if voice not in VOICES:
+            raise ValueError("Unknown local voice")
+        self.voice = voice
+        self.speed = max(0.8, min(1.25, float(command.get("speed", 1.05))))
+        self.interruptible = bool(command.get("interruptible", False))
+        temporary = self.preferences.with_suffix(".tmp")
+        temporary.write_text(json.dumps({
+            "voice": "af_heart" if voice == KAWAII else voice,
+            "kawaii": voice == KAWAII,
+            "speed": self.speed,
+            "interruptible": self.interruptible,
+        }))
+        temporary.replace(self.preferences)
+
+    def submit(self, command):
+        action = command.get("action")
+        pause = action in {"stop", "quit"} or (action == "listen" and not command.get("value", True))
+        with self.lock:
+            if pause or action == "listen":
+                self.enabled.clear()
+                self.session += 1
+                while True:
+                    try:
+                        self.utterances.get_nowait()
+                    except queue.Empty:
+                        break
+            if pause or action == "cancel":
+                self.generation += 1
+                self.cancel.set()
+                sd.stop()
+            if pause:
+                emit("listening", value=False, session=self.request_id)
+            if action == "quit":
+                self.closed.set()
+            command["_session"] = self.session
+            command["_generation"] = self.generation
+        self.commands.put(command)
+
+    def input(self):
+        try:
+            for line in sys.stdin:
+                self.submit(json.loads(line))
+                if self.closed.is_set():
+                    return
+        finally:
+            if not self.closed.is_set():
+                self.submit({"action": "quit"})
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--models", type=Path, required=True)
+    parser.add_argument("--self-test", type=Path)
+    args = parser.parse_args()
+    speech = Speech(args.models)
+    if args.self_test:
+        import soundfile as sf
+        async def preview():
+            chunks = [part async for part in speech.synthesize(PREVIEW)]
+            return np.concatenate([audio for audio, _ in chunks]), chunks[0][1]
+
+        samples, rate = asyncio.run(preview())
+        sf.write(args.self_test, samples, rate)
+        resampled = np.interp(np.arange(0, len(samples), rate/16000),
+                              np.arange(len(samples)), samples).astype(np.float32)
+        emit("self_test", transcript=speech.transcribe(resampled), seconds=len(samples)/rate)
+        return
+    threading.Thread(target=speech.input, daemon=True).start()
+    speech.run()
+
+if __name__ == "__main__":
+    main()
