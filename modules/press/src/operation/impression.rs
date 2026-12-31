@@ -2166,3 +2166,2172 @@ impl AgentHarness {
                             }
                             if planned.tool == "wait" {
                                 if let Ok(Ok(ev)) = tokio::time::timeout(
+                                    std::time::Duration::from_millis(140),
+                                    steer_rx.recv(),
+                                )
+                                .await
+                                {
+                                    if ev.is_user_intent() {
+                                        if let Some(change) = agenda::route(&input, &ev)
+                                        {
+                                            transition = Some(change);
+                                            continue 'planning;
+                                        }
+                                        self.apply_steer_event(
+                                            &run_id,
+                                            step,
+                                            &ev,
+                                            &mut input,
+                                            &mut committed_prefix,
+                                            &mut steer_notes,
+                                        );
+                                    }
+                                }
+                                recovery_note = format!(
+                                    "Do NOT use wait while the user is speaking! Act immediately on what they've said so far (focus/click/screenshot 144p/type completed clause): \"{}\"",
+                                    input.text
+                                );
+                                break;
+                            }
+                        }
+                        // If the DOM already changed mid-turn, convert ONLY a standalone (`idx == 0`)
+                        // non-semantic `wait` into instant `inspect {}`. NEVER convert a chained
+                        // post-action `wait` (`idx > 0`, e.g. `type_text -> wait_for`) or any
+                        // semantic `wait_for`/`wait_gone`/`watch_*` trigger!
+                        if should_convert_mid_turn_wait(
+                            dom_changed_mid_turn,
+                            idx,
+                            &planned,
+                        ) {
+                            planned.tool = "inspect".into();
+                            planned.args = serde_json::json!({});
+                            dom_changed_mid_turn = false;
+                        }
+                        if self.hub.is_cancelled() {
+                            aborted = true;
+                            break;
+                        }
+                        if planned.tool == "done" {
+                            if continuous_mode && !self.hub.is_cancelled() {
+                                recovery_note = "Continuous mode is active until the user says stop — do NOT call done; call wait({\"ms\":15000,\"until_change\":true}) to watch for the next reply!".into();
+                                break;
+                            }
+                            if last_snap.as_ref().is_some_and(|s| {
+                                should_reject_premature_chess_done(s, &input.text)
+                            }) {
+                                recovery_note = "[GAME NOT OVER]: The Chess game is STILL ACTIVE (no Rematch / Checkmate / Game Over popup in DOM yet)! Inspect the live board and play your next move IMMEDIATELY!".into();
+                                break;
+                            }
+                            if needs_visual_verify
+                                && verify_passes < MAX_VISUAL_VERIFY_PASSES
+                                && !self.hub.is_cancelled()
+                            {
+                                self.live_status.write().activity = Activity::Verifying;
+                                verify_passes += 1;
+                                needs_visual_verify = false;
+                                if let Some(ref c) = self.executor.cursor {
+                                    c.hide();
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(
+                                    120,
+                                ))
+                                .await;
+                                if let Some((img, note, detail)) =
+                                    capture_visual_verify_frame(
+                                        verify_passes,
+                                        MAX_VISUAL_VERIFY_PASSES,
+                                    )
+                                {
+                                    pending_images.clear();
+                                    pending_images.push(img);
+                                    verification_frame = true;
+                                    recovery_note = note;
+                                    self.set_status_text(format!(
+                                        "Step {} · Visual verify ({}/{})",
+                                        step, verify_passes, MAX_VISUAL_VERIFY_PASSES
+                                    ));
+                                    self.traces.push_event(
+                                        &run_id,
+                                        TraceEvent::new(
+                                            step,
+                                            TraceEventKind::StatusUpdate,
+                                            format!(
+                                                "Visual Verify (400p · {}/{})",
+                                                verify_passes, MAX_VISUAL_VERIFY_PASSES
+                                            ),
+                                            detail,
+                                        ),
+                                    );
+                                    break;
+                                }
+                            }
+                            final_summary = planned
+                                .args
+                                .get("summary")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Completed.")
+                                .to_string();
+                            final_success =
+                                !is_clarification_or_incomplete(&final_summary);
+                            if final_success
+                                && !pending.is_empty()
+                                && !is_placeholder_done(&final_summary)
+                            {
+                                transition = Some(Change::Finished);
+                                continue 'planning;
+                            }
+                            self.traces.push_event(
+                                &run_id,
+                                TraceEvent::new(
+                                    step,
+                                    TraceEventKind::RunCompleted,
+                                    if final_success { "Done" } else { "Needs Input" },
+                                    &final_summary,
+                                ),
+                            );
+                            aborted = true;
+                            break;
+                        }
+
+                        // If this is step 2+ of a batch and references an ID from pre_batch_snap,
+                        // enrich with its exact element name so re-lookup survives DOM shifts!
+                        if idx > 0 {
+                            if let (Some(pre), Some(obj)) =
+                                (&pre_batch_snap, planned.args.as_object_mut())
+                            {
+                                if !obj.contains_key("name") {
+                                    if let Some(id_str) = obj
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string())
+                                    {
+                                        if let Some(orig) =
+                                            pre.find_node(Some(&id_str), None)
+                                        {
+                                            if !orig.name.is_empty() {
+                                                obj.insert(
+                                                    "name".into(),
+                                                    serde_json::Value::String(
+                                                        orig.name.clone(),
+                                                    ),
+                                                );
+                                                obj.remove("id");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // A watch may resolve to different buttons on the final round.
+                        // Bind only after the watch, never to an ID from before submission.
+                        if planned.tool == "click" {
+                            if let Some(names) =
+                                planned.args.get("one_of").and_then(|v| v.as_str())
+                            {
+                                let target = last_snap
+                                    .as_ref()
+                                    .filter(|snap| {
+                                        pre_batch_snap.as_ref().is_some_and(|pre| {
+                                            pre.window.hwnd == snap.window.hwnd
+                                        })
+                                    })
+                                    .and_then(|snap| {
+                                        crate::executor::enabled_button(snap, names)
+                                    });
+                                let Some(node) = target else {
+                                    batch_reports.push(format!("No unique enabled button for {names}. Inspect the current UI."));
+                                    break;
+                                };
+                                planned.args =
+                                    serde_json::json!({"id":node.id, "name":node.name});
+                            }
+                        }
+
+                        if planned.tool == "draw_strokes" {
+                            if let Some(bounds) = paper {
+                                crate::executor::fit_paper(&mut planned.args, bounds);
+                            }
+                        }
+                        // Loop guard check (allow repeated passive `wait`/`watch_dom` monitors in continuous mode)
+                        let is_passive_watch = continuous_mode
+                            && matches!(planned.tool.as_str(), "wait" | "watch_dom")
+                            && (planned
+                                .args
+                                .get("until_change")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false)
+                                || planned.args.get("watch_text").is_some()
+                                || planned.args.get("wait_for").is_some()
+                                || planned.args.get("wait_gone").is_some()
+                                || planned.args.get("watch_id").is_some()
+                                || planned.args.get("watch_name").is_some());
+                        let sig = format!("{}:{}", planned.tool, planned.args);
+                        if sig == last_tool_sig && !is_passive_watch {
+                            repeat_count += 1;
+                            if repeat_count >= 2 {
+                                recovery_note = format!(
+                                    "Repeated '{}' with no progress. Try a different element, hotkey, coordinate click, or screenshot(resolution=\"480p\").",
+                                    planned.tool
+                                );
+                            }
+                        } else if !is_passive_watch {
+                            last_tool_sig = sig;
+                            repeat_count = 0;
+                        }
+
+                        self.set_status_text(format!(
+                            "Step {} · {}",
+                            step, planned.tool
+                        ));
+                        {
+                            let mut st = self.live_status.write();
+                            st.begin_tool(&planned.tool, &planned.args);
+                        }
+                        self.traces.push_event(
+                            &run_id,
+                            TraceEvent::new(
+                                step,
+                                TraceEventKind::ToolCall,
+                                format!("Tool: {}", planned.tool),
+                                "",
+                            )
+                            .with_tool(&planned.tool, planned.args.clone()),
+                        );
+
+                        // Pinned test actions must not follow a foreground switch, including
+                        // one that happened while the provider was still planning.
+                        if let Some(hwnd) = pinned_hwnd {
+                            if platen::foreground_window_rect().map(|w| w.0)
+                                != Some(hwnd)
+                            {
+                                let _ = self.executor.focus_hwnd(hwnd);
+                                if platen::foreground_window_rect().map(|w| w.0)
+                                    != Some(hwnd)
+                                {
+                                    final_summary = "Sandbox lost focus. Stopped before sending input.".into();
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                        }
+                        let observe_after = step_needs_observe[idx];
+                        let exec_res = tokio::select! {
+                            biased;
+                            _ = self.hub.cancelled() => {
+                                aborted = true;
+                                final_summary = "Cancelled by user.".into();
+                                break;
+                            }
+                            Some(ev) = next_user_intent(steer_rx), if matches!(planned.tool.as_str(), "wait" | "watch_dom") => {
+                                transition = agenda::route(&input, &ev);
+                                if transition.is_none() {
+                                    self.apply_steer_event(&run_id, step, &ev, &mut input, &mut committed_prefix, &mut steer_notes);
+                                    if let Some(ref flag) = self.dom_watch_flag {
+                                        flag.store(cfg.dom_event_steering, std::sync::atomic::Ordering::SeqCst);
+                                    }
+                                }
+                                continue 'planning;
+                            }
+                            r = self.executor.execute_observed(
+                                &planned.tool,
+                                &planned.args,
+                                last_snap.as_ref(),
+                                &cfg,
+                                observe_after,
+                                Some(self.hub.clone()),
+                            ) => r,
+                        };
+                        match exec_res {
+                            Ok(exec) => {
+                                if !observe_after {
+                                    // Brief 30ms inter-step settle so Chromium/Docs processes focus or hotkeys
+                                    // without paying 300-450ms for an unused intermediate UIA DOM scan.
+                                    tokio::time::sleep(
+                                        std::time::Duration::from_millis(30),
+                                    )
+                                    .await;
+                                }
+                                {
+                                    let mut st = self.live_status.write();
+                                    let entry = format!(
+                                        "{} ({}ms)",
+                                        exec.summary, exec.duration_ms
+                                    );
+                                    st.status_text = exec.summary.clone();
+                                    st.tool_text = entry.clone();
+                                    st.tool_history.push(entry);
+                                    if st.tool_history.len() > 10 {
+                                        st.tool_history.remove(0);
+                                    }
+                                }
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(
+                                        step,
+                                        TraceEventKind::ToolResult,
+                                        format!(
+                                            "{} ({}ms)",
+                                            exec.summary, exec.duration_ms
+                                        ),
+                                        &exec.output,
+                                    )
+                                    .with_duration(exec.duration_ms),
+                                );
+                                let changed = exec
+                                    .new_snapshot
+                                    .as_ref()
+                                    .zip(last_snap.as_ref())
+                                    .is_some_and(|(new, old)| {
+                                        new.diff_from(old).is_some()
+                                    });
+                                progress.observe(&planned, changed);
+                                batch_reports
+                                    .push(format!("- {}: {}", exec.tool, exec.output));
+                                recent_actions.push(format!(
+                                    "{}: {}",
+                                    exec.summary,
+                                    exec.output.chars().take(120).collect::<String>()
+                                ));
+                                total_actions_count += 1;
+                                if recent_actions.len() > 10 {
+                                    recent_actions.remove(0);
+                                }
+
+                                if let Some(img) = exec.attached_image {
+                                    pending_images.push(img);
+                                    if needs_visual_verify
+                                        && matches!(
+                                            planned.tool.as_str(),
+                                            "screenshot" | "snippet"
+                                        )
+                                    {
+                                        needs_visual_verify = false;
+                                        verification_frame = true;
+                                        self.live_status.write().activity =
+                                            Activity::Verifying;
+                                        verify_passes += 1;
+                                        if recovery_note.is_empty() {
+                                            recovery_note = format!(
+                                                "[VISUAL VERIFY CHECKPOINT (PASS {}/{})]: Closely inspect the screenshot you just captured for unfilled gaps, seams, asymmetry, or missing details. Fix ALL visible defects in ONE polish batch now, or reply with {{\"done\":\"<verified summary>\"}} only if it visually looks clean and complete!",
+                                                verify_passes, MAX_VISUAL_VERIFY_PASSES
+                                            );
+                                        }
+                                    }
+                                } else if batch_needs_verify
+                                    && !matches!(
+                                        planned.tool.as_str(),
+                                        "screenshot"
+                                            | "snippet"
+                                            | "inspect"
+                                            | "wait"
+                                            | "memory_save"
+                                            | "memory_read"
+                                            | "memory_search"
+                                    )
+                                {
+                                    needs_visual_verify = true;
+                                }
+                                let observed = match (pinned_hwnd, exec.new_snapshot) {
+                                    (Some(hwnd), Some(ref snap))
+                                        if snap.window.hwnd != hwnd =>
+                                    {
+                                        match self
+                                            .executor
+                                            .uia
+                                            .snapshot_window(hwnd, 90)
+                                            .await
+                                        {
+                                            Ok(pinned) => Some(pinned),
+                                            Err(_) => {
+                                                final_summary = "Sandbox window no longer available.".into();
+                                                aborted = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    (_, fresh) => fresh,
+                                };
+                                if let Some(new_snap) = observed {
+                                    self.record_snapshot_visit(&new_snap);
+                                    if idx + 1 == batch_len {
+                                        if let Some(ref prev) = last_snap {
+                                            if let Some(diff) = new_snap.diff_from(prev)
+                                            {
+                                                self.traces.push_event(
+                                                    &run_id,
+                                                    TraceEvent::new(
+                                                        step,
+                                                        TraceEventKind::DomSnapshot,
+                                                        format!("Post-action DOM Diff ({} nodes)", new_snap.nodes.len()),
+                                                        diff,
+                                                    )
+                                                    .with_duration(new_snap.captured_ms),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    last_snap = Some(new_snap);
+                                }
+                                if exec.aborted_by_user {
+                                    aborted = true;
+                                    final_summary =
+                                        "Paused/cancelled by user override.".into();
+                                    break;
+                                }
+                            }
+                            Err(err) => {
+                                self.live_status.write().action_flash = None;
+                                let emsg =
+                                    format!("Error in {}: {err:#}", planned.tool);
+                                self.traces.push_event(
+                                    &run_id,
+                                    TraceEvent::new(
+                                        step,
+                                        TraceEventKind::Error,
+                                        "Tool Error",
+                                        &emsg,
+                                    ),
+                                );
+                                batch_reports
+                                    .push(format!("- {} ERROR: {err:#}", planned.tool));
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(ref flag) = self.dom_watch_flag {
+                        flag.store(
+                            cfg.dom_event_steering,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
+                    }
+                    if !batch_reports.is_empty() {
+                        last_action_report = batch_reports.join("\n");
+                    }
+                    if aborted {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if self.hub.is_cancelled() && final_summary.is_empty() {
+            final_summary = "Cancelled by user.".into();
+        }
+        if final_summary.is_empty() {
+            final_summary = format!("Reached max steps ({}).", cfg.max_steps);
+        }
+
+        // The action cue fades independently, even for tasks shorter than one frame.
+        if let Some(ref flag) = self.dom_watch_flag {
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        let total_ms = started.elapsed().as_millis() as u64;
+        self.traces
+            .finish_run(&run_id, final_success, &final_summary);
+        {
+            let mut st = self.live_status.write();
+            st.running = false;
+            st.activity = Activity::Idle;
+            if !final_success {
+                st.action_flash = None;
+            }
+            st.publish_reply(&final_summary);
+            st.status_text = if final_success {
+                format!("Done ({}ms): {}", total_ms, final_summary)
+            } else {
+                final_summary.clone()
+            };
+        }
+
+        // Persist a compact turn record to session-log.md for 1M+ token recall via memory_search!
+        if !input.text.trim().is_empty()
+            && !final_summary.trim().is_empty()
+            && !self.hub.is_cancelled()
+        {
+            self.executor
+                .memory
+                .append_session_turn(&input.text, &final_summary);
+        }
+
+        // Publish only after both status and total duration are committed, so a
+        // local task shorter than a UI frame cannot leave the UI showing Running.
+        self.traces.push_event(
+            &run_id,
+            TraceEvent::new(
+                offset + steps_taken,
+                TraceEventKind::StatusUpdate,
+                "Ready",
+                "",
+            )
+            .with_duration(total_ms),
+        );
+
+        if provider_blocked {
+            used_provider = false;
+        }
+        if used_provider {
+            // Pre-warm the NEXT standby ACP session in the background so the next command has 0ms setup!
+            let bg_providers = providers.clone();
+            let bg_provider = cfg.provider.clone();
+            let bg_model = cfg.model.clone();
+            let bg_effort = cfg.reasoning_effort;
+            tokio::spawn(async move {
+                let _ = bg_providers
+                    .warm_up_session(bg_provider, &bg_model, bg_effort, SYSTEM_PROMPT)
+                    .await;
+            });
+        }
+
+        // Promote any background pre-compaction that completed before the run ended so the NEXT
+        // utterance in this continuous session inherits it immediately!
+        if let Some(ready) = precompact_slot.write().take() {
+            compacted_memory = Some(ready);
+        }
+
+        let mut history = prior_history;
+        if !input.text.trim().is_empty()
+            && !final_summary.trim().is_empty()
+            && !is_placeholder_done(&final_summary)
+        {
+            history.push(SessionTurn {
+                goal: input.text.clone(),
+                summary: final_summary.clone(),
+            });
+            total_history_turns += 1;
+            if history.len() > 14 {
+                let drop_n = history.len() - 14;
+                history.drain(0..drop_n);
+            }
+        }
+
+        Ok(AgentRunOutcome {
+            latest_input: input,
+            run_id,
+            used_provider,
+            provider_turns_in_session,
+            model_signature,
+            model_label,
+            history,
+            total_history_turns,
+            compacted: compacted_memory,
+            recent_actions,
+            success: final_success,
+            summary: final_summary,
+            steps_taken,
+            cancel_epoch,
+            pending_tasks: if self.hub.is_cancelled() {
+                Vec::new()
+            } else {
+                pending
+            },
+            total_ms,
+        })
+    }
+
+    fn record_snapshot_visit(&self, snap: &UiSnapshot) {
+        if platen::index::is_self_window(&snap.window)
+            || snap.window.title.trim().is_empty()
+        {
+            return;
+        }
+        let doc_url = snap
+            .nodes
+            .iter()
+            .find(|n| n.role == "doc")
+            .and_then(|n| n.value.as_deref())
+            .filter(|v| v.contains("://"));
+        let active_tab = snap
+            .browser_tabs
+            .iter()
+            .find(|t| t.is_selected)
+            .map(|t| t.title.as_str())
+            .unwrap_or("");
+        self.executor.memory.record_visit(
+            doc_url,
+            active_tab,
+            &snap.window.title,
+            &snap.window.process_name,
+        );
+    }
+
+    fn apply_steer_event(
+        &self,
+        run_id: &str,
+        step: usize,
+        ev: &SteerEvent,
+        input: &mut SteerEvent,
+        committed_prefix: &mut String,
+        notes: &mut Vec<String>,
+    ) {
+        match ev.source {
+            SteerSource::VoicePartial
+            | SteerSource::VoiceFinal
+            | SteerSource::TextPartial
+            | SteerSource::TextFinal => {
+                apply_cumulative_voice_update(input, committed_prefix, ev);
+                self.traces.update_goal(run_id, &input.text);
+                self.live_status.write().goal = input.text.clone();
+                let label = if ev.is_final {
+                    "Final Utterance Steer"
+                } else {
+                    "Live 3-Word Steer"
+                };
+                self.traces.push_event(
+                    run_id,
+                    TraceEvent::new(
+                        step,
+                        TraceEventKind::WordSteer,
+                        format!("{} ({} words)", label, input.word_count),
+                        format!(
+                            "Full: \"{}\"{}",
+                            input.text,
+                            ev.delta
+                                .as_deref()
+                                .map(|d| format!(" | New: \"{}\"", d))
+                                .unwrap_or_default()
+                        ),
+                    ),
+                );
+                notes.push(format!(
+                    "[LIVE USER STEER]: Full cumulative goal is now: \"{}\"",
+                    input.text
+                ));
+            }
+            SteerSource::DomChange => {
+                self.traces.push_event(
+                    run_id,
+                    TraceEvent::new(
+                        step,
+                        TraceEventKind::DomChangeSteer,
+                        "Live UIA DOM Change",
+                        &ev.text,
+                    ),
+                );
+                notes.push(format!("[DOM CHANGED]:\n{}", ev.text));
+            }
+            SteerSource::SystemRecovery => {
+                notes.push(format!("[SYSTEM]: {}", ev.text));
+            }
+        }
+    }
+}
+
+async fn next_user_intent(
+    rx: &mut tokio::sync::broadcast::Receiver<SteerEvent>,
+) -> Option<SteerEvent> {
+    loop {
+        match rx.recv().await {
+            Ok(ev) if ev.is_user_intent() => return Some(ev),
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            _ => {}
+        }
+    }
+}
+
+fn apply_cumulative_voice_update(
+    input: &mut SteerEvent,
+    committed_prefix: &mut String,
+    ev: &SteerEvent,
+) {
+    let same_session = ev.session.is_some() && ev.session == input.session;
+    let same_utterance =
+        same_session && ev.utterance.is_some() && ev.utterance == input.utterance;
+    if is_explicit_correction(&ev.text) {
+        committed_prefix.clear();
+        *input = ev.clone();
+        return;
+    }
+    if same_utterance {
+        let merged = merge_voice_clauses(committed_prefix, &ev.text);
+        let wc = merged.split_whitespace().count();
+        let mut next = ev.clone();
+        next.text = merged;
+        next.word_count = wc;
+        *input = next;
+    } else if ev.extends(input) {
+        committed_prefix.clear();
+        *input = ev.clone();
+    } else {
+        // New refinement (possibly typed after speaking): freeze earlier clauses in `committed_prefix`
+        // so subsequent partials of this new utterance NEVER overwrite clause #1!
+        *committed_prefix = input.text.clone();
+        let merged = merge_voice_clauses(committed_prefix, &ev.text);
+        let wc = merged.split_whitespace().count();
+        let mut next = ev.clone();
+        next.text = merged;
+        next.word_count = wc;
+        *input = next;
+    }
+}
+
+fn is_explicit_correction(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    [
+        "actually ",
+        "instead ",
+        "never mind",
+        "nevermind",
+        "scratch that",
+        "forget that",
+        "wait no",
+        "no, ",
+        "no ",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+}
+
+fn merge_voice_clauses(existing: &str, addition: &str) -> String {
+    let a = existing.trim();
+    let b = addition.trim();
+    if a.is_empty() {
+        return b.to_string();
+    }
+    if b.is_empty() {
+        return a.to_string();
+    }
+    let a_low = a.to_ascii_lowercase();
+    let b_low = b.to_ascii_lowercase();
+    if a_low.ends_with(&b_low) {
+        return a.to_string();
+    }
+    if b_low.starts_with(&a_low) {
+        return b.to_string();
+    }
+    if agenda::unfinished_request(a) {
+        return format!("{} {}", a.trim_end_matches(['.', '!', '?', ',']), b);
+    }
+    if a.ends_with(['.', '!', '?']) {
+        format!("{} {}", a, b)
+    } else {
+        format!("{}. {}", a, b)
+    }
+}
+
+fn is_continuous_until_stop_goal(goal: &str) -> bool {
+    let g = goal.to_ascii_lowercase();
+    [
+        "until i say stop",
+        "until i stop",
+        "until stopped",
+        "until i tell you to stop",
+        "hold a convo",
+        "hold a conversation",
+        "keep a convo",
+        "keep a conversation",
+        "keep chatting",
+        "keep talking to",
+        "keep texting",
+        "keep replying",
+        "keep playing",
+        "keep diving",
+        "endless mode",
+        "forever until",
+        "nonstop until",
+        "don't stop until",
+        "dont stop until",
+        "keep going until",
+        "monitor until",
+    ]
+    .iter()
+    .any(|p| g.contains(p))
+}
+
+fn is_visual_creation_step(tool: &str, in_canvas_app: bool) -> bool {
+    tool == "draw_strokes" || (in_canvas_app && tool == "drag")
+}
+
+fn is_visual_creation_batch(
+    steps: &[PlannedStep],
+    in_canvas_app: bool,
+    goal: &str,
+) -> bool {
+    if steps.iter().any(|s| s.tool == "draw_strokes") {
+        return true;
+    }
+    if !in_canvas_app {
+        return false;
+    }
+    let g = goal.to_ascii_lowercase();
+    // Side-by-side pasting / comparing screenshots isn't freehand drawing — don't interrupt mid-paste!
+    if (g.contains("paste") || g.contains("screenshot") || g.contains("side by side"))
+        && !steps.iter().any(|s| s.tool == "draw_strokes")
+    {
+        return false;
+    }
+    if steps
+        .iter()
+        .any(|s| is_visual_creation_step(&s.tool, in_canvas_app))
+    {
+        return true;
+    }
+    let creation_goal = [
+        "draw",
+        "paint",
+        "sketch",
+        "color",
+        "colour",
+        "fill",
+        "design",
+        "illustrat",
+        "diagram",
+        "model",
+        "sculpt",
+        "build",
+        "make a ",
+        "create a ",
+        "add a ",
+        "3d ",
+        "house",
+        "scene",
+        "mesh",
+        "donut",
+        "torus",
+        "cube",
+        "shape",
+    ]
+    .iter()
+    .any(|k| g.contains(k));
+    if !creation_goal {
+        return false;
+    }
+    let mutating_canvas_steps = steps
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.tool.as_str(),
+                "click" | "drag" | "draw_strokes" | "hotkey" | "type_text"
+            )
+        })
+        .count();
+    mutating_canvas_steps >= 2
+}
+
+fn capture_visual_verify_frame(
+    pass: usize,
+    max_passes: usize,
+) -> Option<(ChatImage, String, String)> {
+    let shot = platen::capture_screenshot(
+        platen::ScreenResolution::P400,
+        platen::ScreenshotScope::Window,
+        &[],
+    )
+    .ok()?;
+    let kb = (shot.size_bytes + 512) / 1024;
+    let note = format!(
+        "[VISUAL VERIFY CHECKPOINT (PASS {}/{}) — 400p FRAME ({}x{}, {}KB)]: Screen origin=({},{}), original size={}x{}. Convert image pixel (ix,iy) to screen coords: x = {} + ix*{}/{}, y = {} + iy*{}/{}.\nClosely inspect this fresh 400p screenshot of what you just created! Check for:\n1) Unfilled white slivers/gaps/seams or leaked bucket fills\n2) Missing details, crooked lines, asymmetry, or awkward placement/proportions\n3) Any unfinished part of the user's request (including 3D camera rotation/angle/framing in Blender)\nIf you spot ANY visible defect, fix ALL defects in ONE clean polish batch now using exact coordinates from this 400p frame. ONLY reply with {{\"done\":\"<verified summary>\"}} once the result visually looks genuinely clean and complete!",
+        pass,
+        max_passes,
+        shot.img_width,
+        shot.img_height,
+        kb,
+        shot.orig_left,
+        shot.orig_top,
+        shot.orig_width,
+        shot.orig_height,
+        shot.orig_left,
+        shot.orig_width,
+        shot.img_width.max(1),
+        shot.orig_top,
+        shot.orig_height,
+        shot.img_height.max(1),
+    );
+    let detail = format!(
+        "Captured 400p verify frame ({}x{}, {}KB) — pass {}/{}",
+        shot.img_width, shot.img_height, kb, pass, max_passes
+    );
+    Some((
+        ChatImage {
+            mime_type: shot.mime_type,
+            base64_data: shot.base64_data,
+        },
+        note,
+        detail,
+    ))
+}
+
+/// Computes exact screen coordinates of all 20 standard Windows 11 MS Paint palette swatches
+/// directly from `Color 1`, `Color 2`, and `Edit colors` UIA rects (works at any DPI / position).
+fn paint_palette_hint(snap: &UiSnapshot) -> Option<String> {
+    let c1 = snap.nodes.iter().find(|n| n.name.starts_with("Color 1"))?;
+    let c2 = snap.nodes.iter().find(|n| n.name.starts_with("Color 2"))?;
+    let edit = snap
+        .nodes
+        .iter()
+        .find(|n| n.name.eq_ignore_ascii_case("Edit colors"))?;
+
+    let c1x = c1.center().0 as f64;
+    let edit_x = edit.center().0 as f64;
+    let span = edit_x - c1x;
+    if span < 120.0 {
+        return None;
+    }
+    let y2 = edit.center().1;
+    let c_dy = (c2.center().1 - c1.center().1).max(20) as f64;
+    let y1 = y2 - (c_dy * 0.56).round() as i32;
+
+    const ROW1: [&str; 10] = [
+        "Black",
+        "Gray",
+        "DarkRed",
+        "Red",
+        "Orange",
+        "Yellow",
+        "Green",
+        "Turquoise",
+        "Indigo",
+        "Purple",
+    ];
+    const ROW2: [&str; 10] = [
+        "White",
+        "LightGray",
+        "Brown",
+        "Rose",
+        "Gold",
+        "Cream",
+        "Lime",
+        "SkyBlue",
+        "BlueGray",
+        "Lavender",
+    ];
+
+    let mut r1 = Vec::with_capacity(10);
+    let mut r2 = Vec::with_capacity(10);
+    for i in 0..10 {
+        let x = (c1x + span * (0.116 + 0.748 * (i as f64 / 9.0))).round() as i32;
+        r1.push(format!("{}({},{})", ROW1[i], x, y1));
+        r2.push(format!("{}({},{})", ROW2[i], x, y2));
+    }
+    Some(format!(
+        "EXACT MS PAINT COLOR SWATCH COORDS (click Fill first, then click swatch coord, then click interior of closed region):\n- Row1: {}\n- Row2: {}\n",
+        r1.join(" "),
+        r2.join(" ")
+    ))
+}
+
+/// Builds a compact digest input for the background sidecar pre-compactor.
+/// Returns `None` when there is too little uncovered state (< 3 turns+actions) so short
+/// tasks pay $0 extra tokens and zero sidecar calls.
+fn build_precompaction_input(
+    existing: Option<&CompactedMemory>,
+    prior_history: &[SessionTurn],
+    total_history_turns: usize,
+    recent_actions: &[String],
+    total_actions_count: usize,
+    active_goal: &str,
+) -> Option<String> {
+    let covered_turns = existing.map_or(0, |c| c.covered_turns);
+    let covered_actions = existing.map_or(0, |c| c.covered_actions);
+    let uncovered_turns_n = total_history_turns.saturating_sub(covered_turns);
+    let uncovered_actions_n = total_actions_count.saturating_sub(covered_actions);
+
+    if uncovered_turns_n + uncovered_actions_n < 3 {
+        return None;
+    }
+
+    let mut out = String::with_capacity(1200);
+    if let Some(prev) = existing {
+        if !prev.summary.trim().is_empty() {
+            out.push_str("PRIOR COMPACTED SUMMARY:\n");
+            out.push_str(prev.summary.trim());
+            out.push_str("\n\n");
+        }
+    }
+
+    let take_turns = uncovered_turns_n.min(prior_history.len());
+    if take_turns > 0 {
+        out.push_str("NEW COMPLETED TURNS:\n");
+        let start = prior_history.len() - take_turns;
+        for (i, h) in prior_history[start..].iter().enumerate() {
+            out.push_str(&format!(
+                "{}. User: \"{}\" -> {}\n",
+                covered_turns + i + 1,
+                h.goal,
+                h.summary
+            ));
+        }
+        out.push('\n');
+    }
+
+    let take_actions = uncovered_actions_n.min(recent_actions.len());
+    if take_actions > 0 {
+        out.push_str("RECENT EXECUTED ACTIONS:\n");
+        let start = recent_actions.len() - take_actions;
+        for act in &recent_actions[start..] {
+            out.push_str(&format!("- {}\n", act));
+        }
+        out.push('\n');
+    }
+
+    if !active_goal.trim().is_empty() {
+        out.push_str(&format!("CURRENT ACTIVE GOAL: {}\n", active_goal.trim()));
+    }
+    Some(out)
+}
+
+/// Formats session memory for Turn 1 or after a context rollover.
+/// When a watermarked `CompactedMemory` is present, emits the dense pre-compacted summary
+/// PLUS ONLY the verbatim delta turns & actions executed after the compaction watermark
+/// (zero lost state, zero duplicate tokens, 0ms rollover stall!).
+fn format_session_memory_block(
+    compacted: Option<&CompactedMemory>,
+    prior_history: &[SessionTurn],
+    total_history_turns: usize,
+    recent_actions: &[String],
+    total_actions_count: usize,
+    include_recent_actions: bool,
+) -> String {
+    let mut out = String::new();
+    if let Some(comp) = compacted {
+        if !comp.summary.trim().is_empty() {
+            out.push_str(&format!(
+                "[PRE-COMPACTED SESSION SUMMARY (through turn {})]:\n{}\n",
+                comp.covered_turns,
+                comp.summary.trim()
+            ));
+            let delta_turns = total_history_turns
+                .saturating_sub(comp.covered_turns)
+                .min(prior_history.len());
+            if delta_turns > 0 {
+                out.push_str("[RECENT TURNS SINCE COMPACTION]:\n");
+                let start = prior_history.len() - delta_turns;
+                for (i, h) in prior_history[start..].iter().enumerate() {
+                    out.push_str(&format!(
+                        "{}. User: \"{}\" -> {}\n",
+                        comp.covered_turns + i + 1,
+                        h.goal,
+                        h.summary
+                    ));
+                }
+            }
+            if include_recent_actions {
+                let delta_actions = total_actions_count
+                    .saturating_sub(comp.covered_actions)
+                    .min(recent_actions.len());
+                if delta_actions > 0 {
+                    out.push_str("[RECENT ACTIONS SINCE COMPACTION]:\n");
+                    let start = recent_actions.len() - delta_actions;
+                    for act in &recent_actions[start..] {
+                        out.push_str(&format!("- {}\n", act));
+                    }
+                }
+            }
+            return out;
+        }
+    }
+
+    if !prior_history.is_empty() {
+        out.push_str("[PRIOR TURNS IN THIS SESSION]:\n");
+        for (i, h) in prior_history.iter().rev().take(6).rev().enumerate() {
+            out.push_str(&format!(
+                "{}. User: \"{}\" -> {}\n",
+                i + 1,
+                h.goal,
+                h.summary
+            ));
+        }
+    }
+    if include_recent_actions && !recent_actions.is_empty() {
+        out.push_str("[RECENT ACTIONS CARRIED OVER]:\n");
+        for act in recent_actions.iter().rev().take(6).rev() {
+            out.push_str(&format!("- {}\n", act));
+        }
+    }
+    out
+}
+
+fn is_chess_snap(snap: &UiSnapshot) -> bool {
+    let title = snap.window.title.to_ascii_lowercase();
+    let doc_url = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == "doc")
+        .and_then(|n| n.value.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    title.contains("chess.com")
+        || title.contains("lichess")
+        || doc_url.contains("chess.com")
+        || doc_url.contains("lichess.org")
+}
+
+pub(crate) fn chess_board_rect(snap: &UiSnapshot) -> Option<platen::index::Rect> {
+    if !is_chess_snap(snap) {
+        return None;
+    }
+    snap.nodes
+        .iter()
+        .find(|n| {
+            n.role == "img"
+                && n.rect.width() >= 260
+                && n.rect.height() >= 260
+                && (n.rect.width() - n.rect.height()).abs() <= 24
+        })
+        .map(|n| n.rect)
+        .or_else(|| {
+            let avatar = snap.nodes.iter().find(|n| {
+                n.role == "img" && n.name.starts_with("Avatar") && n.rect.left > 100
+            })?;
+            let settings = snap.nodes.iter().find(|n| {
+                n.role == "btn"
+                    && n.name == "Settings"
+                    && n.rect.left > avatar.rect.left + 260
+            })?;
+            let size = settings.rect.left - avatar.rect.left;
+            let top = avatar.rect.bottom + 20;
+            Some(platen::index::Rect {
+                left: avatar.rect.left,
+                top,
+                right: avatar.rect.left + size,
+                bottom: top + size,
+            })
+        })
+}
+
+fn should_convert_mid_turn_wait(
+    dom_changed_mid_turn: bool,
+    step_idx: usize,
+    planned: &PlannedStep,
+) -> bool {
+    dom_changed_mid_turn
+        && step_idx == 0
+        && planned.tool == "wait"
+        && !crate::executor::has_semantic_dom_watch(&planned.args)
+}
+
+pub(crate) fn is_chess_move_number(s: &str) -> bool {
+    let t = s.trim();
+    let Some(num) = t.strip_suffix('.') else {
+        return false;
+    };
+    !num.is_empty() && num.len() <= 3 && num.chars().all(|c| c.is_ascii_digit())
+}
+
+pub(crate) fn is_chess_san_move(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 2 || t.len() > 8 || t.contains(' ') {
+        return false;
+    }
+    if matches!(
+        t,
+        "O-O" | "O-O-O" | "O-O+" | "O-O#" | "O-O-O+" | "O-O-O#" | "0-0" | "0-0-0"
+    ) {
+        return true;
+    }
+    let first = t.as_bytes()[0];
+    let starts_ok = matches!(first, b'K' | b'Q' | b'R' | b'B' | b'N' | b'a'..=b'h');
+    let has_rank = t.bytes().any(|b| matches!(b, b'1'..=b'8'));
+    let chars_ok = t.bytes().all(|b| {
+        matches!(
+            b,
+            b'K' | b'Q' | b'R' | b'B' | b'N' | b'a'..=b'h' | b'1'..=b'8' | b'x' | b'=' | b'+' | b'#' | b'!' | b'?'
+        )
+    });
+    starts_ok && has_rank && chars_ok
+}
+
+pub(crate) fn is_chess_game_over(snap: &UiSnapshot) -> bool {
+    snap.nodes.iter().any(|n| {
+        let low = n.name.trim().to_ascii_lowercase();
+        low == "rematch"
+            || low == "new bot"
+            || low.contains("you beat ")
+            || low.contains("you won")
+            || low.contains("by checkmate")
+            || low.contains("stalemate")
+            || low.contains("draw by")
+            || (is_chess_san_move(n.name.trim()) && low.ends_with('#'))
+    })
+}
+
+fn should_reject_premature_chess_done(snap: &UiSnapshot, goal: &str) -> bool {
+    if !is_chess_snap(snap) || is_chess_game_over(snap) {
+        return false;
+    }
+    let g = goal.to_ascii_lowercase();
+    g.split(|c: char| !c.is_alphanumeric())
+        .any(|w| matches!(w, "checkmate" | "mate" | "beat" | "win"))
+}
+
+/// Extracts the visible algebraic move list and turn/game-over state from a live Chess.com /
+/// Lichess UIA snapshot so the model NEVER wastes a standalone 5s `wait` turn when it's already
+/// White's turn!
+fn chess_live_game_state(snap: &UiSnapshot) -> String {
+    if is_chess_game_over(snap) {
+        return "LIVE GAME STATE: GAME OVER. Verify the result and winner. A rematch button alone does not establish a win.\n".into();
+    }
+
+    let mut pairs: Vec<(String, Vec<String>)> = Vec::new();
+    let mut cur_num: Option<String> = None;
+    let mut cur_moves: Vec<String> = Vec::new();
+    for node in &snap.nodes {
+        if !matches!(node.role.as_str(), "text" | "btn" | "link" | "item") {
+            continue;
+        }
+        let name = node.name.trim();
+        if is_chess_move_number(name) {
+            if let Some(num) = cur_num.take() {
+                pairs.push((num, std::mem::take(&mut cur_moves)));
+            }
+            cur_num = Some(name.to_string());
+        } else if cur_num.is_some() && cur_moves.len() < 2 && is_chess_san_move(name) {
+            cur_moves.push(name.to_string());
+        }
+    }
+    if let Some(num) = cur_num {
+        pairs.push((num, cur_moves));
+    }
+
+    if pairs.is_empty() {
+        if !snap
+            .nodes
+            .iter()
+            .any(|n| n.name.trim() == "Starting Position")
+        {
+            return "LIVE GAME STATE: No readable move list. Verify turn from the board.\n".into();
+        }
+        return "LIVE GAME STATE: New game (no moves yet) | WHITE TO MOVE NOW — play your opening move IMMEDIATELY!\n".into();
+    }
+
+    let tail_str: String = pairs
+        .iter()
+        .rev()
+        .take(5)
+        .rev()
+        .map(|(num, mvs)| {
+            if mvs.is_empty() {
+                num.clone()
+            } else {
+                format!("{num} {}", mvs.join(" "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let last_count = pairs.last().map(|(_, m)| m.len()).unwrap_or(0);
+    let last_move = pairs
+        .last()
+        .and_then(|(_, m)| m.last())
+        .map(String::as_str)
+        .unwrap_or("");
+    if last_count == 0 {
+        return format!(
+            "LIVE GAME STATE: Incomplete row [{tail_str}]. Verify turn from the board.\n"
+        );
+    }
+    if last_count == 2 {
+        format!(
+            "LIVE GAME STATE: Recent moves [{tail_str}] | WHITE TO MOVE NOW (opponent already replied '{last_move}') — play your next move IMMEDIATELY; NEVER emit a standalone wait turn!\n"
+        )
+    } else {
+        format!(
+            "LIVE GAME STATE: Recent moves [{tail_str}] | Last recorded move: White '{last_move}'. If the board image already shows Black's reply, play immediately; otherwise wait(until_change:true, ms:3000).\n"
+        )
+    }
+}
+
+/// Dynamically computes exact screen pixel centers for all 64 squares (`a1..h8`) on Chess.com /
+/// Lichess directly from the live square board UIA bounding box (zero hardcoded screen coords!).
+fn chess_board_hint(snap: &UiSnapshot) -> Option<String> {
+    let board_rect = chess_board_rect(snap)?;
+
+    let w = board_rect.width() as f64;
+    let h = board_rect.height() as f64;
+    let files = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+    let mut fx = Vec::with_capacity(8);
+    let mut ry = Vec::with_capacity(8);
+    for i in 0..8 {
+        let cx = (board_rect.left as f64 + (i as f64 + 0.5) * w / 8.0).round() as i32;
+        let cy = (board_rect.top as f64 + (i as f64 + 0.5) * h / 8.0).round() as i32;
+        fx.push(format!("{}={}", files[i], cx));
+        ry.push(format!("{}={}", 8 - i, cy));
+    }
+    let state_line = chess_live_game_state(snap);
+    Some(format!(
+        "EXACT CHESS BOARD COORDS (8x8 [{},{}..{},{}], play a move with [click(from_x,from_y), click(to_x,to_y), wait(until_change:true, delay_ms:450, ms:3500)]):\n- Files (x, White at bottom): {}\n- Ranks (y, White at bottom): {}\n(If Black is at bottom, reverse files h..a and ranks 1..8.)\n{}",
+        board_rect.left,
+        board_rect.top,
+        board_rect.right,
+        board_rect.bottom,
+        fx.join(" "),
+        ry.join(" "),
+        state_line
+    ))
+}
+
+/// Dynamically computes Blender's 3D Viewport and Scripting Text Editor centers from the live
+/// Blender window rect so ANY 3D model can be generated in one fast native `bpy` sweep!
+fn blender_workspace_hint(snap: &UiSnapshot) -> Option<String> {
+    if !snap
+        .window
+        .process_name
+        .to_ascii_lowercase()
+        .contains("blender")
+    {
+        return None;
+    }
+    let r = snap.window.rect;
+    let w = r.width();
+    let h = r.height();
+    if w < 300 || h < 300 {
+        return None;
+    }
+    let vp_x = r.left + (w * 42) / 100;
+    let vp_y = r.top + (h * 46) / 100;
+    let te_x = r.left + (w * 52) / 100;
+    let te_y = r.top + (h * 45) / 100;
+    Some(format!(
+        "BLENDER WORKSPACE COORDS (window [{},{}..{},{}]): 3D Viewport=({vp_x},{vp_y}), Scripting Text Editor=({te_x},{te_y}).\nFASTEST WAY TO BUILD ANY COLORED 3D SCENE IN 1 TURN: [hotkey('escape'), hotkey('ctrl+pageup'), hotkey('alt+n', x:{te_x}, y:{te_y}), clipboard_write(text:'import bpy, math\\n...', paste:true, x:{te_x}, y:{te_y}), hotkey('alt+p', x:{te_x}, y:{te_y}), hotkey('ctrl+pagedown'), hotkey('z', x:{vp_x}, y:{vp_y}), hotkey('2', x:{vp_x}, y:{vp_y}), hotkey('numpad1', x:{vp_x}, y:{vp_y}), hotkey('home', x:{vp_x}, y:{vp_y}), drag(button:'middle', dx:-150, dy:85)]. Keep ground compact (~7x7) so the hero model fills the frame, put front details (door/windows/face) on -Y, and end bpy script with bpy.ops.object.select_all(action='DESELECT')!\n",
+        r.left, r.top, r.right, r.bottom
+    ))
+}
+
+/// Dynamically computes clean side-by-side layout anchor coordinates inside Excalidraw's live `doc`.
+fn excalidraw_canvas_hint(snap: &UiSnapshot) -> Option<String> {
+    let title = snap.window.title.to_ascii_lowercase();
+    let doc = snap.nodes.iter().find(|n| n.role == "doc")?;
+    let url = doc.value.as_deref().unwrap_or("").to_ascii_lowercase();
+    if !title.contains("excalidraw") && !url.contains("excalidraw.com") {
+        return None;
+    }
+    let r = doc.rect;
+    let w = r.width();
+    let h = r.height();
+    if w < 400 || h < 300 {
+        return None;
+    }
+    let cx = r.left + w / 2;
+    let cy = r.top + (h * 48) / 100;
+    let left_x = r.left + (w * 32) / 100;
+    let right_x = r.left + (w * 74) / 100;
+    let label_y = r.top + (h * 72) / 100;
+    Some(format!(
+        "EXCALIDRAW: Prefer editable shapes. Use R rectangles, O ellipses and L straight lines with one drag per element. Align shared edges. Use P only for organic curves or explicit pen requests. Escape to deselect. Inspect the result before claiming completion. CANVAS LAYOUT (doc [{},{}..{},{}]): Paste lands at Center=({cx},{cy}). For side-by-side comparison: Left slot=({left_x},{cy}), Center VS=({cx},{cy}), Right slot=({right_x},{cy}), Below-Left label=({left_x},{label_y}), Below-Right label=({right_x},{label_y}). Press hotkey('escape') after dragging an image so the floating left properties panel closes cleanly!\n",
+        r.left, r.top, r.right, r.bottom
+    ))
+}
+
+fn is_canvas_app_snap(snap: &UiSnapshot) -> bool {
+    let title = snap.window.title.to_ascii_lowercase();
+    let proc = snap.window.process_name.to_ascii_lowercase();
+    let doc_url = snap
+        .nodes
+        .iter()
+        .find(|n| n.role == "doc")
+        .and_then(|n| n.value.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [
+        "excalidraw",
+        "figma",
+        "figjam",
+        "tldraw",
+        "miro",
+        "canva",
+        "whiteboard",
+        "photopea",
+        "photoshop",
+        "krita",
+        "gimp",
+        "mspaint",
+        "paint",
+        "blender",
+        "draw.io",
+        "diagrams.net",
+        "lucidchart",
+        "illustrator",
+        "chess.com",
+        "lichess",
+    ]
+    .iter()
+    .any(|k| title.contains(k) || proc.contains(k) || doc_url.contains(k))
+}
+
+fn needs_canvas_vision(snap: &UiSnapshot, goal: &str, round: usize) -> bool {
+    let interactive_count = snap.nodes.iter().filter(|n| n.is_interactive()).count();
+    if interactive_count <= 8 || is_canvas_app_snap(snap) {
+        return true;
+    }
+    if round == 1 {
+        let g = goal.to_ascii_lowercase();
+        let spatial_goal = [
+            "draw ",
+            "circle",
+            "ellipse",
+            "rectangle",
+            "square",
+            "arrow",
+            "sketch",
+            "diagram",
+            "donut",
+            "torus",
+            "cube",
+            "mesh",
+            "highlight",
+            "annotate",
+            "point to",
+        ]
+        .iter()
+        .any(|k| g.contains(k));
+        if spatial_goal {
+            return true;
+        }
+    }
+    false
+}
+
+/// Bound idle planning, including alternation between the same few actions.
+/// A productive task can keep working across provider context rollovers.
+#[derive(Default)]
+struct Progress {
+    goal: String,
+    idle: usize,
+    recent: std::collections::VecDeque<u64>,
+}
+
+impl Progress {
+    fn stalled(&mut self, goal: &str) -> bool {
+        if self.goal != goal {
+            self.goal = goal.into();
+            self.idle = 0;
+            self.recent.clear();
+        }
+        self.idle += 1;
+        self.idle > 3
+    }
+
+    fn observe(&mut self, action: &PlannedStep, changed: bool) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        action.tool.hash(&mut h);
+        action.args.hash(&mut h);
+        let key = h.finish();
+        let passive = matches!(
+            action.tool.as_str(),
+            "wait" | "watch_dom" | "inspect" | "screenshot" | "snippet"
+        );
+        if changed || (!passive && !self.recent.contains(&key)) {
+            self.idle = 0;
+        }
+        if self.recent.len() == 64 {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(key);
+    }
+}
+
+#[test]
+fn productive_tasks_continue_beyond_24_but_idle_plans_stop() {
+    let mut progress = Progress::default();
+    for i in 0..40 {
+        assert!(!progress.stalled("organize"));
+        progress.observe(
+            &PlannedStep {
+                tool: "click".into(),
+                args: serde_json::json!({"id":i}),
+            },
+            false,
+        );
+    }
+    for _ in 0..3 {
+        assert!(!progress.stalled("organize"));
+        progress.observe(
+            &PlannedStep {
+                tool: "inspect".into(),
+                args: serde_json::json!({}),
+            },
+            false,
+        );
+    }
+    assert!(progress.stalled("organize"));
+    assert!(!progress.stalled("new request"));
+}
+
+// Display only the short user-facing action plan in the response envelope.
+fn public_plan(raw: &str) -> Option<String> {
+    let fields = raw
+        .trim_start()
+        .strip_prefix('{')?
+        .trim_start()
+        .strip_prefix("\"thought\"")?;
+    let value = fields.trim_start().strip_prefix(':')?.trim_start();
+    let plan = serde_json::Deserializer::from_str(value)
+        .into_iter::<String>()
+        .next()?
+        .ok()?;
+    (!plan.trim().is_empty()).then(|| plan.trim().chars().take(240).collect())
+}
+
+fn ready_reply(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case("READY")
+        || matches!(extract_decision(raw), Ok(AgentDecision::Done { summary, .. }) if summary.trim().eq_ignore_ascii_case("READY"))
+}
+
+fn model_error(raw: &str, model: &str) -> String {
+    if let Some(quota) = provider_limit(raw, model) {
+        return quota;
+    }
+    let low = raw.to_ascii_lowercase();
+    if [
+        "network is unreachable",
+        "connection refused",
+        "connection reset",
+        "dns error",
+        "failed to connect",
+        "error sending request",
+        "no such host",
+        "internet disconnected",
+        "network error",
+        "connection timed out",
+    ]
+    .iter()
+    .any(|e| low.contains(e))
+    {
+        return "Network connection weak or unavailable. Check your internet and retry.".into();
+    }
+    if low.contains("timeout") || low.contains("timed out") {
+        return "Model took too long. Check the connection or choose another model in Settings.".into();
+    }
+    if [
+        "unauthorized",
+        "sign in",
+        "not authenticated",
+        "401",
+        "invalid api key",
+    ]
+    .iter()
+    .any(|e| low.contains(e))
+    {
+        return format!("Sign in again for {model} in Settings.");
+    }
+    format!("{model} unavailable. Choose a working model in Settings.")
+}
+
+fn provider_limit(raw: &str, provider: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let label = if [
+        "quota reached",
+        "quota exceeded",
+        "quota exhausted",
+        "insufficient_quota",
+        "usage limit reached",
+        "hit your usage limit",
+        "exceeded your current quota",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        "quota reached"
+    } else if [
+        "rate limit reached",
+        "rate limit exceeded",
+        "rate_limit_exceeded",
+        "too many requests",
+        "http 429",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+    {
+        "rate limited"
+    } else {
+        return None;
+    };
+    let reset = lower
+        .split_once("resets in ")
+        .and_then(|(_, s)| s.split_whitespace().next())
+        .map(|s| s.trim_end_matches(['.', ',', '"']))
+        .filter(|s| {
+            s.len() <= 24
+                && s.starts_with(|c: char| c.is_ascii_digit())
+                && s.ends_with(['s', 'm', 'h', 'd'])
+                && s.chars().all(|c| c.is_ascii_digit() || "smhd".contains(c))
+        });
+    Some(match reset {
+        Some(delay) => format!(
+            "{provider} {label}. Resets in {delay}. Switch providers or retry later."
+        ),
+        None => format!("{provider} {label}. Switch providers or retry later."),
+    })
+}
+
+fn is_placeholder_done(summary: &str) -> bool {
+    let s = summary.trim();
+    if s.is_empty() {
+        return true;
+    }
+    let alnum = s.chars().filter(|c| c.is_alphanumeric()).count();
+    if alnum < 2 {
+        return true;
+    }
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "..." | "…" | "concise verified result" | "<verified summary>"
+    )
+}
+
+fn drawing_request(goal: &str) -> bool {
+    goal.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "draw" | "sketch" | "illustrate" | "drawing"
+        )
+    })
+}
+
+fn missing_draw_tool(summary: &str) -> bool {
+    let s = summary.to_ascii_lowercase().replace('’', "'");
+    [
+        "can't draw",
+        "cannot draw",
+        "unable to draw",
+        "no drawing tool",
+        "can't access the canvas",
+    ]
+    .iter()
+    .any(|phrase| s.contains(phrase))
+}
+
+fn is_clarification_or_incomplete(summary: &str) -> bool {
+    let s = summary.trim();
+    let low = s.to_ascii_lowercase();
+    s.ends_with('?')
+        || missing_draw_tool(s)
+        || low.starts_with("incomplete:")
+        || low.contains("is incomplete")
+        || low.contains("please specify")
+        || low.contains("haven't said what")
+        || low.contains("what would you like me to")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn readiness_and_status_are_distinct() {
+        assert!(super::ready_reply(r#"{"done":"READY"}"#));
+        assert!(!super::ready_reply(r#"{"tool":"click","args":{}}"#));
+        assert!(!super::ready_reply("not ready"));
+        assert!(super::model_error("dns error", "Test").contains("Network"));
+        assert!(!super::model_error("quota exceeded", "Test").contains("Network"));
+        assert!(super::model_error("invalid model", "Test").contains("Settings"));
+        assert_eq!(
+            super::public_plan(r#"{"thought":"Choose shapes","steps":["#).as_deref(),
+            Some("Choose shapes")
+        );
+        assert!(super::public_plan(r#"{"thought":"Choos"#).is_none());
+    }
+
+    #[test]
+    fn a_missing_canvas_report_is_not_success() {
+        assert!(super::drawing_request("Open paint? And draw a Lamborghini"));
+        assert!(!super::drawing_request("Open the drawer"));
+        assert!(super::is_clarification_or_incomplete(
+            "Paint is open, but I can’t draw on its canvas with the tools available in this session."
+        ));
+    }
+
+    #[test]
+    fn quota_notices_keep_the_reset_time_and_drop_the_upsell() {
+        let warning = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h13m56s.";
+        assert_eq!(
+            super::provider_limit(warning, "Antigravity").unwrap(),
+            "Antigravity quota reached. Resets in 1h13m56s. Switch providers or retry later."
+        );
+        assert!(super::provider_limit("HTTP 429 Too Many Requests", "API").is_some());
+        assert!(super::provider_limit("invalid JSON", "API").is_none());
+    }
+
+    #[test]
+    fn activity_and_reply_clock_are_independent() {
+        let mut live = super::LiveStatus::default();
+        live.begin_tool("open_url", &serde_json::Value::Null);
+        assert_eq!(live.activity, super::Activity::Acting);
+        live.publish_reply("Opened");
+        let clock = live.output_clock.clone();
+        assert!(chrono::NaiveTime::parse_from_str(&clock, "%H:%M:%S").is_ok());
+        live.begin_tool("watch_dom", &serde_json::Value::Null);
+        assert_eq!(live.activity, super::Activity::Watching);
+        assert_eq!(live.output_clock, clock);
+        assert_eq!(live.output_text, "Opened");
+        live.begin_tool("screenshot", &serde_json::Value::Null);
+        assert_eq!(live.activity, super::Activity::Reading);
+    }
+
+    use super::*;
+
+    #[test]
+    fn merges_multi_clause_voice_instructions_without_erasing_earlier_clauses() {
+        let m1 = merge_voice_clauses("Niko Omilana", "And play his most popular video");
+        let m2 = merge_voice_clauses(&m1, "And comment Good video.");
+        assert_eq!(
+            m2,
+            "Niko Omilana. And play his most popular video. And comment Good video."
+        );
+        assert!(is_explicit_correction("Actually open Spotify instead"));
+        assert!(!is_explicit_correction("And play his most popular video"));
+    }
+
+    #[test]
+    fn join_voice_noun_phrase_across_silence() {
+        assert_eq!(
+            super::merge_voice_clauses("Can you draw a", "car like a Lamborghini"),
+            "Can you draw a car like a Lamborghini"
+        );
+    }
+
+    #[test]
+    fn typed_refinement_preserves_the_voice_goal() {
+        let mut input = SteerEvent::voice_final("Draw a house", 3).in_session(1);
+        let edit = SteerEvent::text_final("make it red", 3).in_session(2);
+        apply_cumulative_voice_update(&mut input, &mut String::new(), &edit);
+        assert_eq!(input.text, "Draw a house. make it red");
+    }
+
+    #[test]
+    fn multi_clause_streaming_partials_never_erase_earlier_clause() {
+        let mut input = SteerEvent::voice_final("Open Google Docs.", 3)
+            .in_session(10)
+            .in_utterance(1);
+        let mut prefix = String::new();
+
+        let p1 = SteerEvent::voice_partial("and type heading", "and type heading", 3)
+            .in_session(10)
+            .in_utterance(2);
+        apply_cumulative_voice_update(&mut input, &mut prefix, &p1);
+        assert_eq!(input.text, "Open Google Docs. and type heading");
+
+        // Second partial of utterance #2 must KEEP "Open Google Docs." intact!
+        let p2 = SteerEvent::voice_partial(
+            "and type heading one what's up",
+            "one what's up",
+            6,
+        )
+        .in_session(10)
+        .in_utterance(2);
+        apply_cumulative_voice_update(&mut input, &mut prefix, &p2);
+        assert_eq!(
+            input.text,
+            "Open Google Docs. and type heading one what's up"
+        );
+
+        // Explicit correction replaces cleanly
+        let corr = SteerEvent::voice_final("Actually open YouTube instead.", 4)
+            .in_session(10)
+            .in_utterance(3);
+        apply_cumulative_voice_update(&mut input, &mut prefix, &corr);
+        assert_eq!(input.text, "Actually open YouTube instead.");
+        assert!(prefix.is_empty());
+    }
+
+    #[test]
+    fn flags_clarification_questions_as_not_completed() {
+        assert!(is_clarification_or_incomplete(
+            "Your request ('Send') is incomplete — please specify who to send to."
+        ));
+        assert!(is_clarification_or_incomplete(
+            "What would you like me to write?"
+        ));
+        assert!(!is_clarification_or_incomplete(
+            "Typed and sent 'Who is this?' in WhatsApp."
+        ));
+    }
+
+    #[test]
+    fn attaches_canvas_auto_vision_for_excalidraw_even_with_many_toolbar_nodes() {
+        use platen::index::{UiNode, WindowInfo};
+        let mut snap = UiSnapshot::default();
+        snap.window = WindowInfo {
+            title: "Main: Excalidraw Whiteboard".into(),
+            process_name: "Dia.exe".into(),
+            ..Default::default()
+        };
+        for i in 0..30 {
+            snap.nodes.push(UiNode {
+                id: format!("e{i}"),
+                role: "btn".into(),
+                name: format!("Tool {i}"),
+                automation_id: String::new(),
+                value: None,
+                state: None,
+                rect: platen::index::Rect::default(),
+                actions: vec![platen::index::UiAction::Invoke],
+                has_focus: false,
+                is_enabled: true,
+                runtime_id: Vec::new(),
+            });
+        }
+        assert!(needs_canvas_vision(&snap, "Draw a circle", 1));
+        assert!(needs_canvas_vision(&snap, "Color it green", 2));
+
+        snap.window.title = "Main: LinkedIn Feed".into();
+        assert!(!needs_canvas_vision(&snap, "Scroll down", 1));
+        assert!(needs_canvas_vision(
+            &snap,
+            "Highlight the setup.exe file",
+            1
+        ));
+    }
+
+    #[test]
+    fn computes_exact_ms_paint_palette_swatch_coordinates() {
+        use platen::index::{Rect, UiNode};
+        let node = |name: &str, cx: i32, cy: i32| UiNode {
+            id: "e1".into(),
+            role: "rad".into(),
+            name: name.into(),
+            automation_id: String::new(),
+            value: None,
+            state: None,
+            rect: Rect {
+                left: cx - 20,
+                top: cy - 20,
+                right: cx + 20,
+                bottom: cy + 20,
+            },
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: Vec::new(),
+        };
+        let mut snap = UiSnapshot::default();
+        snap.nodes.push(node("Color 1: Black", 1742, 381));
+        snap.nodes.push(node("Color 2: White", 1742, 457));
+        snap.nodes.push(node("Edit colors", 2326, 419));
+
+        let hint = paint_palette_hint(&snap).unwrap();
+        assert!(hint.contains("DarkRed(1907,376)"), "hint={hint}");
+        assert!(hint.contains("Brown(1907,419)"), "hint={hint}");
+        assert!(hint.contains("Cream(2052,419)"), "hint={hint}");
+        assert!(hint.contains("SkyBlue(2150,419)"), "hint={hint}");
+    }
+
+    #[test]
+    fn requires_visual_verify_for_drawing_and_canvas_creation_batches_only() {
+        let step = |tool: &str| PlannedStep {
+            tool: tool.into(),
+            args: serde_json::json!({}),
+        };
+
+        // Any draw_strokes batch (even with trailing done!) MUST trigger visual verification
+        assert!(is_visual_creation_batch(
+            &[
+                step("click"),
+                step("draw_strokes"),
+                step("click"),
+                step("done")
+            ],
+            true,
+            "Make a 3D house colored",
+        ));
+        assert!(is_visual_creation_batch(
+            &[step("draw_strokes"), step("done")],
+            false,
+            "Sketch a star",
+        ));
+
+        // Canvas drag or multi-step Blender hotkey creation triggers visual verify
+        assert!(is_visual_creation_batch(
+            &[step("drag"), step("done")],
+            true,
+            "Draw a box",
+        ));
+        assert!(is_visual_creation_batch(
+            &[step("hotkey"), step("hotkey"), step("hotkey"), step("done")],
+            true,
+            "Build a 3D house mesh in Blender",
+        ));
+
+        // Non-creation 1-step canvas actions and non-canvas apps stay 0ms overhead!
+        assert!(!is_visual_creation_batch(
+            &[step("hotkey"), step("done")],
+            true,
+            "Undo in Paint",
+        ));
+        assert!(!is_visual_creation_batch(
+            &[step("click"), step("type_text"), step("done")],
+            false,
+            "Search LinkedIn",
+        ));
+    }
+
+    #[test]
+    fn detects_continuous_until_stop_conversation_goals() {
+        assert!(is_continuous_until_stop_goal(
+            "Text my friend Ali and hold a convo with him until I say stop"
+        ));
+        assert!(is_continuous_until_stop_goal(
+            "Keep replying to him until I stop"
+        ));
+        assert!(is_continuous_until_stop_goal(
+            "Keep playing Krillion until I say stop"
+        ));
+        assert!(!is_continuous_until_stop_goal("Text Ali hey what's up"));
+        assert!(is_placeholder_done("..."));
+        assert!(is_placeholder_done("…"));
+        assert!(is_placeholder_done(""));
+        assert!(!is_placeholder_done("Opened Downloads."));
+    }
+
+    #[test]
+    fn watermarked_precompaction_preserves_inflight_delta_and_skips_short_runs() {
+        let turn = |g: &str, s: &str| SessionTurn {
+            goal: g.into(),
+            summary: s.into(),
+        };
+
+        // Short 1-turn run pays zero background compaction overhead
+        assert!(
+            build_precompaction_input(
+                None,
+                &[turn("Open WhatsApp", "Opened WhatsApp")],
+                1,
+                &["open_url: WhatsApp".into()],
+                1,
+                "Open WhatsApp",
+            )
+            .is_none()
+        );
+
+        // Long session builds compact digest across turns + actions
+        let history = vec![
+            turn("Open WhatsApp", "Opened WhatsApp Web tab"),
+            turn("Message Saim", "Sent 'meeting at 8pm' to Saim"),
+            turn("Open YouTube", "Playing Lofi Girl"),
+            turn("Open Excalidraw", "Drew architecture boxes"),
+        ];
+        let actions = vec![
+            "open_url: WhatsApp".into(),
+            "type_text: meeting at 8pm".into(),
+            "open_url: YouTube".into(),
+            "draw_strokes: 2 boxes".into(),
+        ];
+        let digest =
+            build_precompaction_input(None, &history, 4, &actions, 4, "Color boxes")
+                .unwrap();
+        assert!(digest.contains("Message Saim"));
+        assert!(digest.contains("meeting at 8pm"));
+
+        // Suppose background compaction captured turns 1..2 (actions 1..2), while turns 3..4 ran concurrently!
+        let compacted = CompactedMemory {
+            summary: "- Opened WhatsApp Web and told Saim 'meeting at 8pm'".into(),
+            covered_turns: 2,
+            covered_actions: 2,
+            elapsed_ms: 950,
+        };
+        let rendered = format_session_memory_block(
+            Some(&compacted),
+            &history,
+            4,
+            &actions,
+            4,
+            true,
+        );
+        assert!(rendered.contains("[PRE-COMPACTED SESSION SUMMARY (through turn 2)]"));
+        assert!(rendered.contains("meeting at 8pm"));
+        assert!(rendered.contains("[RECENT TURNS SINCE COMPACTION]"));
+        assert!(rendered.contains("3. User: \"Open YouTube\""));
+        assert!(rendered.contains("4. User: \"Open Excalidraw\""));
+        // Turns 1..2 MUST NOT be duplicated verbatim after the summary
+        assert!(!rendered.contains("1. User: \"Open WhatsApp\""));
+        assert!(rendered.contains("draw_strokes: 2 boxes"));
+        assert!(!rendered.contains("open_url: WhatsApp"));
+    }
+
+    #[test]
+    fn computes_dynamic_chess_blender_and_excalidraw_layout_hints() {
+        use platen::index::{Rect, UiNode, WindowInfo};
+
+        // 1. Chess.com 1088x1088 square board
+        let mut chess = UiSnapshot::default();
+        chess.window = WindowInfo {
+            title: "Main: Play Chess Online - Chess.com".into(),
+            process_name: "Dia.exe".into(),
+            ..Default::default()
+        };
+        chess.nodes.push(UiNode {
+            id: "e16".into(),
+            role: "doc".into(),
+            name: "Chess.com".into(),
+            automation_id: String::new(),
+            value: Some("https://www.chess.com/play/computer".into()),
+            state: None,
+            rect: Rect {
+                left: 470,
+                top: 90,
+                right: 3052,
+                bottom: 1804,
+            },
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        });
+        chess.nodes.push(UiNode {
+            id: "e20".into(),
+            role: "img".into(),
+            name: String::new(),
+            automation_id: String::new(),
+            value: None,
+            state: None,
+            rect: Rect {
+                left: 916,
+                top: 222,
+                right: 2004,
+                bottom: 1310,
+            },
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        });
+        let ch = chess_board_hint(&chess).unwrap();
+        assert!(ch.contains("a=984"), "ch={ch}");
+        assert!(ch.contains("e=1528"), "ch={ch}");
+        assert!(ch.contains("2=1106"), "ch={ch}");
+        assert!(ch.contains("4=834"), "ch={ch}");
+
+        // 2. Blender workspace coords
+        let mut bl = UiSnapshot::default();
+        bl.window = WindowInfo {
+            title: "Blender 5.3.1".into(),
+            process_name: "blender.exe".into(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 3000,
+                bottom: 1800,
+            },
+            ..Default::default()
+        };
+        let bh = blender_workspace_hint(&bl).unwrap();
+        assert!(bh.contains("3D Viewport=(1260,828)"), "bh={bh}");
+        assert!(bh.contains("Scripting Text Editor=(1560,810)"), "bh={bh}");
+
+        // 3. Excalidraw layout coords
+        let mut ex = UiSnapshot::default();
+        ex.window = WindowInfo {
+            title: "Main: Excalidraw Whiteboard".into(),
+            process_name: "Dia.exe".into(),
+            ..Default::default()
+        };
+        ex.nodes.push(UiNode {
+            id: "e16".into(),
+            role: "doc".into(),
+            name: "Excalidraw".into(),
+            automation_id: String::new(),
+            value: Some("https://excalidraw.com/".into()),
+            state: None,
+            rect: Rect {
+                left: 470,
+                top: 90,
+                right: 3050,
+                bottom: 1800,
+            },
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        });
+        let eh = excalidraw_canvas_hint(&ex).unwrap();
+        assert!(eh.contains("Left slot="), "eh={eh}");
+        assert!(eh.contains("Right slot="), "eh={eh}");
+    }
+
+    #[test]
+    fn mid_turn_dom_change_never_breaks_chained_or_semantic_waits() {
+        let semantic_wait = PlannedStep {
+            tool: "wait".into(),
+            args: serde_json::json!({"wait_for": "DESCEND ▼|SURFACE ▲", "ms": 7500}),
+        };
+        let cv_wait = PlannedStep {
+            tool: "wait".into(),
+            args: serde_json::json!({"until_change": true, "delay_ms": 450, "ms": 3500}),
+        };
+        // Standalone non-semantic wait at idx 0 converts when DOM already changed mid-turn
+        assert!(should_convert_mid_turn_wait(true, 0, &cv_wait));
+        assert!(!should_convert_mid_turn_wait(false, 0, &cv_wait));
+        // Chained wait at idx > 0 (e.g. click -> click -> wait, or type_text -> wait) NEVER converts!
+        assert!(!should_convert_mid_turn_wait(true, 1, &cv_wait));
+        assert!(!should_convert_mid_turn_wait(true, 2, &cv_wait));
+        // Semantic DOM predicate wait NEVER converts even at idx == 0!
+        assert!(!should_convert_mid_turn_wait(true, 0, &semantic_wait));
+        assert!(!should_convert_mid_turn_wait(true, 1, &semantic_wait));
+    }
+
+    #[test]
+    fn chess_live_game_state_detects_turn_and_checkmate() {
+        use platen::index::{Rect, UiNode};
+        let txt = |name: &str| UiNode {
+            id: "e1".into(),
+            role: "text".into(),
+            name: name.into(),
+            automation_id: String::new(),
+            value: None,
+            state: None,
+            rect: Rect::default(),
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        };
+        let mut snap = UiSnapshot::default();
+        assert!(chess_live_game_state(&snap).contains("No readable move list"));
+        snap.nodes.push(txt("Starting Position"));
+        assert!(chess_live_game_state(&snap).contains("WHITE TO MOVE NOW"));
+        snap.nodes.push(txt("1."));
+        assert!(chess_live_game_state(&snap).contains("Incomplete row"));
+        snap.nodes.clear();
+
+        snap.nodes
+            .extend([txt("1."), txt("e4"), txt("c5"), txt("2."), txt("Bc4")]);
+        assert!(chess_live_game_state(&snap).contains("White 'Bc4'"));
+
+        snap.nodes.push(txt("Nc6"));
+        let st = chess_live_game_state(&snap);
+        assert!(st.contains("WHITE TO MOVE NOW"), "st={st}");
+        assert!(st.contains("Nc6"), "st={st}");
+
+        snap.nodes.push(txt("Rematch"));
+        assert!(chess_live_game_state(&snap).contains("GAME OVER"));
+    }
+
+    #[test]
+    fn rejects_premature_chess_done_until_game_over_visible() {
+        use platen::index::{Rect, UiNode, WindowInfo};
+        let mut snap = UiSnapshot::default();
+        snap.window = WindowInfo {
+            title: "Main: Play Chess Online - Chess.com".into(),
+            process_name: "Dia.exe".into(),
+            ..Default::default()
+        };
+        assert!(should_reject_premature_chess_done(
+            &snap,
+            "Checkmate the bot as fast as you can"
+        ));
+        assert!(!should_reject_premature_chess_done(&snap, "Open Chess.com"));
+        assert!(!should_reject_premature_chess_done(
+            &snap,
+            "Estimate window size"
+        ));
+
+        snap.nodes.push(UiNode {
+            id: "e50".into(),
+            role: "btn".into(),
+            name: "Rematch".into(),
+            automation_id: String::new(),
+            value: None,
+            state: None,
+            rect: Rect::default(),
+            actions: vec![],
+            has_focus: false,
+            is_enabled: true,
+            runtime_id: vec![],
+        });
+        assert!(!should_reject_premature_chess_done(
+            &snap,
+            "Checkmate the bot as fast as you can"
+        ));
+    }
+}
