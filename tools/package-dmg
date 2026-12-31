@@ -1,0 +1,27 @@
+#!/bin/zsh
+# Make a release image from the exact bundle already built and tested.
+set -eu
+root="${0:A:h:h}"
+cd "$root/dist"
+app="$PWD/Anya.app"
+[[ -d "$app" ]] || { print -u2 'Run ./tools/build-mac first.'; exit 1; }
+codesign --verify --strict "$app"
+version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+arch=$(lipo -archs "$app/Contents/MacOS/anya")
+[[ "$arch" == arm64 ]] || { print -u2 "Expected arm64, found $arch"; exit 1; }
+name="Anya-$version-macOS-arm64.dmg"
+temp=$(mktemp -d "$PWD/.dmg.XXXXXX")
+mounted=0
+cleanup() {
+    if (( mounted )); then
+        hdiutil detach "$temp/mount" -quiet || return 1
+    fi
+    rm -rf "$temp"
+}
+trap cleanup EXIT
+mkdir "$temp/payload" "$temp/mount"
+cp -cR "$app" "$temp/payload/Anya.app"
+ln -s /Applications "$temp/payload/Applications"
+for notice in LICENSE NOTICE LICENSES/MIT.txt; do
+    cmp "$root/$notice" "$app/Contents/Resources/$notice"
+done
