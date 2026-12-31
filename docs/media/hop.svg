@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 158" role="img" aria-labelledby="title">
+  <title id="title">Anya's little ink bunny</title>
+  <style>
+    .bunny { animation: hop 1.4s ease-in-out infinite; }
+    @keyframes hop {
+      0%, 60%, 100% { transform: translateY(0); }
+      30% { transform: translateY(-24px); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .bunny { animation: none; }
+    }
+  </style>
+  <rect width="360" height="158" rx="16" fill="#101010"/>
+  <ellipse cx="180" cy="137" rx="46" ry="3" fill="#666"/>
+  <g stroke="#fff" stroke-width="2" fill="none" stroke-linecap="round">
+    <path d="M112 73h12m-6-6v12m123 24h8m-4-4v8M211 31h6m-3-3v6"/>
+    <path d="m257 52 3 8 7 2-7 3-3 8-3-8-7-3 7-2z" fill="#fff"/>
+    <path d="M103 113l11 4m-7-16 11 9m149 17-13 2"/>
+  </g>
+  <g class="bunny" stroke="#101010" stroke-width="3" stroke-linejoin="round" stroke-linecap="round" fill="white">
+    <circle cx="216" cy="116" r="10"/>
+    <path d="M152 108Q139 101 139 88Q139 70 160 63C133 26 158 13 174 60Q180 59 186 60C202 13 227 26 200 63Q221 70 221 88Q221 102 208 108Q221 121 207 127C212 137 193 141 187 132H173C167 141 148 137 153 127Q139 121 152 108Z"/>
+    <path d="M155 41l9 15m41-15-9 15m-37 56q13 14 14 0m28 0q-13 14-14 0" stroke-width="2.5" fill="none"/>
+    <g fill="#101010"><ellipse cx="162" cy="86" rx="2" ry="3"/><ellipse cx="198" cy="86" rx="2" ry="3"/></g>
+    <path d="M174 90q3 5 6 0 3 5 6 0m-33 4h8m38 0h8" stroke-width="2" fill="none"/>
+  </g>
+</svg>
