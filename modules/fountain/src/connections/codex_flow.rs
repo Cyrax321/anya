@@ -417,3 +417,422 @@ impl WarmCodexClient {
         &self,
         model: &str,
         effort: ReasoningEffort,
+        system_prompt: &str,
+    ) -> Result<()> {
+        let clean_model = normalize_codex_model(model);
+        if let Some(ref existing) = *self.standby_thread.lock().await {
+            if existing.model == clean_model
+                && existing.effort == effort
+                && existing.system_prompt == system_prompt
+            {
+                return Ok(());
+            }
+        }
+        let tid = self.create_thread(&clean_model, system_prompt).await?;
+        *self.standby_thread.lock().await = Some(StandbyThread {
+            thread_id: tid,
+            model: clean_model,
+            effort,
+            system_prompt: system_prompt.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn create_thread(&self, model: &str, system_prompt: &str) -> Result<String> {
+        let mut params = json!({
+            "cwd": self.cwd.to_string_lossy(),
+            "ephemeral": true,
+            "approvalPolicy": "never",
+            "sandbox": "read-only",
+            "personality": "none",
+            "baseInstructions": codex_base_instructions(system_prompt),
+            "config": {
+                "notify": [],
+                "mcp_servers": {}
+            }
+        });
+        if !model.is_empty() && model != "default" {
+            params["model"] = json!(model);
+        }
+        let resp = self
+            .request("thread/start", params, Duration::from_secs(20))
+            .await
+            .context("Codex thread/start failed")?;
+        let tid = resp
+            .pointer("/thread/id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("Codex thread/start returned no thread.id"))?
+            .to_string();
+        Ok(tid)
+    }
+
+    pub async fn cancel_active_turn(&self) {
+        let target = {
+            let guard = self.active_turn.lock().await;
+            guard.as_ref().and_then(|a| {
+                a.turn_id
+                    .as_ref()
+                    .map(|tid| (a.thread_id.clone(), tid.clone()))
+            })
+        };
+        if let Some((thread_id, turn_id)) = target {
+            let _ = self
+                .request(
+                    "turn/interrupt",
+                    json!({ "threadId": thread_id, "turnId": turn_id }),
+                    Duration::from_millis(450),
+                )
+                .await;
+            let _ = self
+                .wait_for_inflight_drain(Duration::from_millis(450))
+                .await;
+        }
+    }
+
+    async fn wait_for_inflight_drain(&self, max_wait: Duration) -> bool {
+        let deadline = Instant::now() + max_wait;
+        loop {
+            if self.active_turn.lock().await.is_none() {
+                return true;
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let notified = self.turn_done_notify.notified();
+            if self.active_turn.lock().await.is_none() {
+                return true;
+            }
+            if tokio::time::timeout(rem, notified).await.is_err() {
+                return self.active_turn.lock().await.is_none();
+            }
+        }
+    }
+
+    pub async fn send_turn(
+        &self,
+        req: &TurnRequest,
+        delta_tx: Option<mpsc::UnboundedSender<TurnDelta>>,
+    ) -> Result<TurnResponse> {
+        let started = Instant::now();
+        let clean_model = normalize_codex_model(&req.model);
+
+        let mut force_new_thread = req.new_session;
+        if !force_new_thread && self.active_turn.lock().await.is_some() {
+            let drained = self
+                .wait_for_inflight_drain(Duration::from_millis(750))
+                .await;
+            if !drained {
+                tracing::info!(
+                    "Previous Codex turn still draining after 750ms; rotating to fresh thread"
+                );
+                force_new_thread = true;
+            }
+        }
+
+        let mut attempts = 0usize;
+        loop {
+            attempts += 1;
+            let model_changed = {
+                let cur = self.active_model.lock().await;
+                !cur.is_empty() && *cur != clean_model
+            };
+            let need_new = force_new_thread
+                || model_changed
+                || self.active_thread_id.lock().await.is_none();
+
+            let (thread_id, inline_sys_override) = if need_new {
+                let popped = {
+                    let mut guard = self.standby_thread.lock().await;
+                    if guard.as_ref().is_some_and(|st| {
+                        st.model == clean_model && st.system_prompt == req.system_prompt
+                    }) {
+                        guard.take().map(|st| st.thread_id)
+                    } else {
+                        None
+                    }
+                };
+                let tid = if let Some(ready_tid) = popped {
+                    tracing::debug!(
+                        "Using pre-warmed standby Codex thread {} (0ms setup!)",
+                        ready_tid
+                    );
+                    ready_tid
+                } else {
+                    self.create_thread(&clean_model, &req.system_prompt).await?
+                };
+                *self.active_thread_id.lock().await = Some(tid.clone());
+                *self.active_model.lock().await = clean_model.clone();
+                *self.active_effort.lock().await = req.effort;
+                *self.active_system_prompt.lock().await = req.system_prompt.clone();
+                (tid, false)
+            } else {
+                let tid = self.active_thread_id.lock().await.clone().unwrap();
+                *self.active_effort.lock().await = req.effort;
+                // If mode instructions switched mid-task (e.g. PAINT_PLAN -> PAINT_REVIEW),
+                // keep the warm KV-cached thread and prepend the new contract cleanly!
+                let sys_changed =
+                    *self.active_system_prompt.lock().await != req.system_prompt;
+                if sys_changed {
+                    *self.active_system_prompt.lock().await = req.system_prompt.clone();
+                }
+                (tid, sys_changed && !req.system_prompt.is_empty())
+            };
+
+            let prompt_text = if inline_sys_override {
+                format!("{}\n\n{}", req.system_prompt, req.prompt)
+            } else {
+                req.prompt.clone()
+            };
+            let input_items = build_turn_inputs(&prompt_text, &req.images);
+
+            let (local_tx, mut local_rx) = mpsc::unbounded_channel::<TurnDelta>();
+            let (done_tx, done_rx) = oneshot::channel::<TurnDone>();
+            {
+                let mut guard = self.active_turn.lock().await;
+                *guard = Some(ActiveTurn {
+                    thread_id: thread_id.clone(),
+                    turn_id: None,
+                    delta_tx: local_tx,
+                    fallback_text: String::new(),
+                    done_tx: Some(done_tx),
+                });
+            }
+
+            let delta_fwd = delta_tx.clone();
+            let collector = tokio::spawn(async move {
+                let mut text = String::new();
+                let mut thoughts = String::new();
+                while let Some(d) = local_rx.recv().await {
+                    match &d {
+                        TurnDelta::Thought(t) => thoughts.push_str(t),
+                        TurnDelta::Text(t) => text.push_str(t),
+                    }
+                    if let Some(ref ext) = delta_fwd {
+                        let _ = ext.send(d);
+                    }
+                }
+                (text, thoughts)
+            });
+
+            let mut turn_params = json!({
+                "threadId": thread_id,
+                "effort": req.effort.as_str(),
+                "summary": codex_reasoning_summary(req.effort),
+                "input": input_items
+            });
+            if !clean_model.is_empty() && clean_model != "default" {
+                turn_params["model"] = json!(clean_model);
+            }
+
+            let start_res = self
+                .request("turn/start", turn_params, Duration::from_secs(15))
+                .await;
+
+            match start_res {
+                Ok(val) => {
+                    if let Some(tid) = val.pointer("/turn/id").and_then(|v| v.as_str())
+                    {
+                        let mut guard = self.active_turn.lock().await;
+                        if let Some(active) = guard.as_mut() {
+                            if active.thread_id == thread_id {
+                                active.turn_id = Some(tid.to_string());
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    self.active_turn.lock().await.take();
+                    self.turn_done_notify.notify_waiters();
+                    let _ = collector.await;
+                    if attempts < 2 {
+                        tracing::warn!(
+                            "Codex turn/start failed on attempt 1 ({err:#}); rotating to fresh thread"
+                        );
+                        force_new_thread = true;
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+
+            let wait_res = tokio::time::timeout(Duration::from_secs(45), done_rx).await;
+            let done = match wait_res {
+                Ok(Ok(d)) => d,
+                Ok(Err(_)) => {
+                    self.active_turn.lock().await.take();
+                    let _ = collector.await;
+                    return Err(anyhow!("Codex turn stream closed unexpectedly"));
+                }
+                Err(_) => {
+                    self.cancel_active_turn().await;
+                    self.active_turn.lock().await.take();
+                    self.turn_done_notify.notify_waiters();
+                    let _ = collector.await;
+                    self.shutdown().await;
+                    return Err(anyhow!("Codex took more than 45 seconds to respond"));
+                }
+            };
+
+            let (mut text, thoughts) = collector.await.unwrap_or_default();
+            if text.trim().is_empty() && !done.fallback_text.trim().is_empty() {
+                text = done.fallback_text;
+            }
+
+            if done.status == "failed" && text.trim().is_empty() {
+                let emsg = done
+                    .error
+                    .unwrap_or_else(|| "Codex turn failed without output".into());
+                if attempts < 2 && is_retryable_thread_error(&emsg) {
+                    force_new_thread = true;
+                    continue;
+                }
+                return Err(anyhow!("Codex turn failed: {emsg}"));
+            }
+
+            return Ok(TurnResponse {
+                raw_text: text,
+                thoughts,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(mut child) = self.child.lock().await.take() {
+            let _ = child.kill().await;
+        }
+    }
+}
+
+fn normalize_codex_model(model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        "gpt-6-luna".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn codex_reasoning_summary(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::Low => "none",
+        ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::XHigh => {
+            "concise"
+        }
+    }
+}
+
+fn codex_base_instructions(system_prompt: &str) -> String {
+    let contract = "Produce ONLY one raw JSON object for the external Anya Windows desktop runner. Anya executes all desktop actions after you respond. Never invoke built-in shell, file, patch, or MCP tools.";
+    if system_prompt.trim().is_empty() {
+        contract.to_string()
+    } else {
+        format!("{contract}\n\n{system_prompt}")
+    }
+}
+
+fn build_turn_inputs(prompt_text: &str, images: &[ChatImage]) -> Vec<Value> {
+    let mut items = Vec::with_capacity(images.len() + 1);
+    for img in images {
+        let detail = if img.base64_data.len() <= 24_000 {
+            "low"
+        } else {
+            "high"
+        };
+        items.push(json!({
+            "type": "image",
+            "url": format!("data:{};base64,{}", img.mime_type, img.base64_data),
+            "detail": detail
+        }));
+    }
+    items.push(json!({
+        "type": "text",
+        "text": prompt_text
+    }));
+    items
+}
+
+fn build_server_request_reply(req_id: &Value, method: &str) -> Value {
+    match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+            json!({ "id": req_id, "result": { "decision": "decline" } })
+        }
+        "execCommandApproval" | "applyPatchApproval" => {
+            json!({ "id": req_id, "result": { "decision": "denied" } })
+        }
+        "item/permissions/requestApproval" => {
+            json!({ "id": req_id, "result": { "permissions": {} } })
+        }
+        "mcpServer/elicitation/request" => {
+            json!({ "id": req_id, "result": { "action": "decline" } })
+        }
+        "item/tool/call" => {
+            json!({
+                "id": req_id,
+                "result": {
+                    "contentItems": [{
+                        "type": "input_text",
+                        "text": "Built-in CLI tools are disabled. Return ONLY one raw JSON object for Anya."
+                    }],
+                    "success": false
+                }
+            })
+        }
+        _ => json!({
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": "Unsupported server request in Anya desktop planner"
+            }
+        }),
+    }
+}
+
+fn is_retryable_thread_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("in progress")
+        || low.contains("busy")
+        || low.contains("interrupted")
+        || low.contains("thread not found")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_compact_base_instructions_and_image_detail_tiers() {
+        let base = codex_base_instructions("SYS");
+        assert!(base.contains("Never invoke built-in shell"));
+        assert!(base.ends_with("SYS"));
+
+        let small_img = ChatImage {
+            mime_type: "image/jpeg".into(),
+            base64_data: "A".repeat(12_000),
+        };
+        let big_img = ChatImage {
+            mime_type: "image/jpeg".into(),
+            base64_data: "B".repeat(36_000),
+        };
+        let items = build_turn_inputs("Click Send", &[small_img, big_img]);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["type"], "image");
+        assert_eq!(items[0]["detail"], "low");
+        assert_eq!(items[1]["detail"], "high");
+        assert_eq!(items[2]["type"], "text");
+        assert_eq!(items[2]["text"], "Click Send");
+    }
+
+    #[test]
+    fn disables_reasoning_summary_on_low_for_min_latency_and_declines_approvals() {
+        assert_eq!(codex_reasoning_summary(ReasoningEffort::Low), "none");
+        assert_eq!(codex_reasoning_summary(ReasoningEffort::Medium), "concise");
+
+        let reply = build_server_request_reply(
+            &json!(7),
+            "item/commandExecution/requestApproval",
+        );
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["result"]["decision"], "decline");
+    }
+}
