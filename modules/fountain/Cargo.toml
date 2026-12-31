@@ -1,0 +1,21 @@
+[package]
+name = "anya-fountain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "fountain"
+path = "src/deck.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+plate.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
