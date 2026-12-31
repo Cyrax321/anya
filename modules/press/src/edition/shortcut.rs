@@ -618,3 +618,623 @@ fn youtube_search_launch(goal: &str, is_final: bool) -> Option<LocalLaunch> {
         "https://www.youtube.com/results?search_query={}",
         encode_query_param(clean)
     );
+    Some(LocalLaunch {
+        tool: "open_url",
+        args: json!({"url": url}),
+        has_trailing_clause: should_open_video || !is_final,
+    })
+}
+
+/// Instant mid-sentence launcher for action-in-app phrases like `"make it in blender"`,
+/// `"play krillion for me"`, or `"play chess against the bot"` so the target app/game opens
+/// immediately (<25ms) while the LLM plans the task!
+fn action_in_target_launch(goal: &str) -> Option<LocalLaunch> {
+    let cmd = command(goal);
+    if cmd.ends_with(" in blender")
+        || cmd.starts_with("make a ") && cmd.contains(" in blender")
+    {
+        return Some(LocalLaunch {
+            tool: "open_app",
+            args: json!({"app": "blender"}),
+            has_trailing_clause: true,
+        });
+    }
+    if [
+        "play krillion",
+        "play krillian",
+        "play krilion",
+        "play krilian",
+        "play grillian",
+    ]
+    .iter()
+    .any(|p| cmd == *p || cmd.starts_with(&format!("{p} ")))
+    {
+        return Some(LocalLaunch {
+            tool: "switch_tab",
+            args: json!({"target": "krillion", "fallback_url": "https://krillion.io/"}),
+            has_trailing_clause: true,
+        });
+    }
+    if cmd.starts_with("play chess")
+        || (cmd.contains("chess.com") && cmd.contains("checkmate"))
+    {
+        return Some(LocalLaunch {
+            tool: "switch_tab",
+            args: json!({"target": "chess", "fallback_url": "https://www.chess.com/play/computer"}),
+            has_trailing_clause: true,
+        });
+    }
+    None
+}
+
+fn encode_query_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut prev_space = false;
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+                prev_space = false;
+            }
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                if !prev_space && !out.is_empty() {
+                    out.push('+');
+                    prev_space = true;
+                }
+            }
+            other => {
+                out.push_str(&format!("%{:02X}", other));
+                prev_space = false;
+            }
+        }
+    }
+    while out.ends_with('+') {
+        out.pop();
+    }
+    out
+}
+
+/// Instant <15ms fast-path for `"open (my) file explorer and go to downloads/desktop/documents"`
+/// and `"search <query> on google"` / `"google <query>"` (when final).
+fn direct_folder_or_web_search(goal: &str, is_final: bool) -> Option<LocalLaunch> {
+    let cmd = command(goal);
+    for (needle, folder) in [
+        ("go to downloads", "Downloads"),
+        ("to downloads", "Downloads"),
+        ("go to desktop", "Desktop"),
+        ("go to documents", "Documents"),
+        ("go to pictures", "Pictures"),
+        ("go to videos", "Videos"),
+    ] {
+        if cmd.contains("explorer") && cmd.ends_with(needle) {
+            return Some(LocalLaunch {
+                tool: "open_path",
+                args: json!({"path": folder}),
+                has_trailing_clause: !is_final,
+            });
+        }
+    }
+    if is_final {
+        let google_q = cmd
+            .strip_prefix("google ")
+            .or_else(|| cmd.strip_prefix("search google for "))
+            .or_else(|| cmd.strip_prefix("search on google for "))
+            .or_else(|| {
+                cmd.strip_suffix(" on google").and_then(|h| {
+                    h.strip_prefix("search ")
+                        .or_else(|| h.strip_prefix("search for "))
+                        .or_else(|| h.strip_prefix("look up "))
+                })
+            });
+        if let Some(q) = google_q.map(str::trim).filter(|q| q.len() >= 2) {
+            return Some(LocalLaunch {
+                tool: "open_url",
+                args: json!({"url": format!("https://www.google.com/search?q={}", encode_query_param(q))}),
+                has_trailing_clause: false,
+            });
+        }
+    }
+    None
+}
+
+/// Dispatches unambiguous launches immediately — including mid-sentence prefixes like
+/// "open google docs and", "open calculator and", or "open blender, delete the cube"
+/// so the browser or desktop app opens in <25ms WHILE the user keeps speaking!
+pub fn early_launch(
+    input: &plate::SteerEvent,
+    apps: Option<&AppCatalog>,
+) -> Option<LocalLaunch> {
+    if let Some(special) = direct_folder_or_web_search(&input.text, input.is_final) {
+        return Some(special);
+    }
+    if let Some((tool, args)) =
+        launch_with_catalog_state(&input.text, input.is_final, apps)
+    {
+        return Some(LocalLaunch {
+            tool,
+            args,
+            has_trailing_clause: !input.is_final,
+        });
+    }
+    if let Some(yt) = youtube_search_launch(&input.text, input.is_final) {
+        return Some(yt);
+    }
+    if let Some(act) = action_in_target_launch(&input.text) {
+        return Some(act);
+    }
+    let raw = input.text.trim().trim_end_matches(['.', '!', '?']);
+    let low = raw.to_ascii_lowercase();
+
+    // 1. Trailing conjunction (works even on a paused partial like "Open Calculator and")
+    for suffix in [" and", " then", ","] {
+        if let Some(head) = low.strip_suffix(suffix) {
+            let head_raw = &raw[..head.len()];
+            if let Some((tool, args)) =
+                launch_with_catalog_state(head_raw.trim_end_matches(','), false, apps)
+            {
+                return Some(LocalLaunch {
+                    tool,
+                    args,
+                    has_trailing_clause: true,
+                });
+            }
+        }
+    }
+    // 2. Multi-clause sentence: "open google docs and type what's up" / "go back to whatsapp and message saim"
+    for sep in [" and ", " then ", ", "] {
+        if let Some(pos) = low.find(sep) {
+            let head_raw = &raw[..pos];
+            let tail = &raw[pos + sep.len()..];
+            if !tail.trim().is_empty() {
+                if let Some((tool, args)) = launch_with_catalog_state(
+                    head_raw.trim_end_matches(','),
+                    input.is_final,
+                    apps,
+                ) {
+                    return Some(LocalLaunch {
+                        tool,
+                        args,
+                        has_trailing_clause: true,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Location questions point to an existing control or text. Preserve filenames and punctuation.
+pub(crate) fn location_query(goal: &str) -> Option<String> {
+    let cmd = command(goal);
+    let mut q = [
+        "show me where ",
+        "show where ",
+        "where exactly is ",
+        "where is ",
+        "where's ",
+        "where’s ",
+        "where can i find ",
+        "where does it say ",
+        "point out ",
+        "point to ",
+        "highlight ",
+        "locate ",
+        "find on screen ",
+    ]
+    .iter()
+    .find_map(|prefix| cmd.strip_prefix(prefix))?
+    .trim();
+    for suffix in [
+        " please",
+        " on my screen",
+        " on the screen",
+        " on this page",
+        " on screen",
+        " written",
+        " located",
+        " shown",
+        " is",
+        " appears",
+    ] {
+        q = q.strip_suffix(suffix).unwrap_or(q).trim();
+    }
+    for prefix in [
+        "is ",
+        "it says ",
+        "it reads ",
+        "i can find ",
+        "the ",
+        "file named ",
+        "file called ",
+        "file ",
+        "words ",
+        "word ",
+        "phrase ",
+        "text ",
+    ] {
+        q = q.strip_prefix(prefix).unwrap_or(q).trim();
+    }
+    for suffix in [" file", " button", " link"] {
+        q = q.strip_suffix(suffix).unwrap_or(q).trim();
+    }
+    let q = q.trim_matches(['"', '\'', '“', '”', '‘', '’']).trim();
+    (!q.is_empty()).then(|| q.to_lowercase())
+}
+
+fn contains_phrase(text: &str, q: &str) -> bool {
+    text.match_indices(q).any(|(i, _)| {
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        !text[..i].chars().next_back().is_some_and(is_word)
+            && !text[i + q.len()..].chars().next().is_some_and(is_word)
+    })
+}
+
+pub(crate) fn point_out(goal: &str, snap: &UiSnapshot) -> Option<LocalLaunch> {
+    let q = location_query(goal)?;
+    let mut best = 0;
+    let mut hit = None;
+    for node in &snap.nodes {
+        if node.rect.is_empty()
+            || matches!(node.role.as_str(), "doc" | "window" | "pane")
+        {
+            continue;
+        }
+        let mut score = 0;
+        for field in [node.name.as_str(), node.value.as_deref().unwrap_or("")] {
+            let text = field.trim().to_lowercase();
+            if text == q {
+                score = 2;
+                break;
+            }
+            // Never silently select the wrong file by matching a prefix like setup.exe.bak.
+            if !q.contains('.') && q.chars().count() >= 3 && contains_phrase(&text, &q)
+            {
+                score = 1;
+            }
+        }
+        if score > best {
+            best = score;
+            hit = Some(node);
+        } else if score == best && hit.is_some_and(|n| n.rect != node.rect) {
+            hit = None;
+        }
+    }
+    let node = hit?;
+    let label = if best == 2 && node.name.eq_ignore_ascii_case(&q) {
+        node.name.as_str()
+    } else {
+        &q
+    };
+    Some(LocalLaunch {
+        tool: "annotate_screen",
+        args: json!({"id": node.id, "label": label, "arrow": false}),
+        has_trailing_clause: false,
+    })
+}
+
+pub fn playback(goal: &str, snap: &UiSnapshot) -> Option<(&'static str, Value)> {
+    let verb = match command(goal).as_str() {
+        "pause" | "pause it" | "pause video" | "pause the video"
+        | "pause this video" => "Pause",
+        "resume" | "resume video" | "resume the video" | "play it" => "Play",
+        _ => return None,
+    };
+    if !snap.nodes.iter().any(|n| {
+        n.role == "doc"
+            && n.value
+                .as_deref()
+                .is_some_and(|url| url.starts_with("https://www.youtube.com/watch?"))
+    }) {
+        return None;
+    }
+    let mut buttons = snap.nodes.iter().filter(|n| {
+        n.role == "btn"
+            && n.is_enabled
+            && (n.name == format!("{verb} (k)")
+                || n.name == format!("{verb} keyboard shortcut k"))
+    });
+    let button = buttons.next()?;
+    buttons
+        .next()
+        .is_none()
+        .then(|| ("click", json!({"id": button.id})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn location_questions_highlight_one_visible_match_without_opening_it() {
+        let make = |name: &str, top| {
+            serde_json::from_value::<platen::index::UiNode>(json!({
+                "id": format!("e{top}"), "role":"item", "name":name, "actions":[],
+                "rect":{"left":12, "top":top, "right":252, "bottom":top+24}
+            }))
+            .unwrap()
+        };
+        let mut snap = UiSnapshot::default();
+        snap.nodes.push(make("Report.pdf", 10));
+        snap.nodes.push(make("Report.pdf.bak", 40));
+        snap.nodes.push(make("Your payment is due on Friday", 70));
+        for goal in [
+            "Show me where the file Report.pdf is",
+            "Where is report.pdf?",
+            "Can you point to the Report.pdf file?",
+        ] {
+            let launch = point_out(goal, &snap).unwrap();
+            assert_eq!(launch.tool, "annotate_screen");
+            assert_eq!(launch.args["id"], "e10");
+        }
+        for goal in [
+            "Where is 'payment' written?",
+            "Show me where it says payment is due",
+            "Show me where payment is written",
+            "Where does it say Friday?",
+        ] {
+            assert_eq!(point_out(goal, &snap).unwrap().args["id"], "e70");
+        }
+        snap.nodes.push(make("Payment history", 100));
+        for goal in [
+            "Where is payment written",
+            "Where is pay",
+            "Open Report.pdf",
+            "Where is missing.pdf",
+            "Show me where report.pdf is and open it",
+        ] {
+            assert!(point_out(goal, &snap).is_none(), "{goal}");
+        }
+    }
+
+    #[test]
+    fn launch_at_a_clear_clause_boundary() {
+        use plate::SteerEvent;
+        let partial = |text| SteerEvent::voice_partial(text, text, 3);
+        let final_ev = |text| SteerEvent::voice_final(text, 6);
+
+        let yt = early_launch(&partial("Open YouTube and"), None).unwrap();
+        assert_eq!((yt.tool, yt.args), launch("Open YouTube").unwrap());
+        assert!(yt.has_trailing_clause);
+
+        let docs_mid =
+            early_launch(&partial("Uh, can you open Google Docs and"), None).unwrap();
+        assert_eq!(docs_mid.tool, "open_url");
+        assert_eq!(docs_mid.args["url"], "https://docs.new");
+        assert!(docs_mid.has_trailing_clause);
+
+        let docs_full =
+            early_launch(&final_ev("Open docs and type what's up"), None).unwrap();
+        assert_eq!(docs_full.tool, "open_url");
+        assert_eq!(docs_full.args["url"], "https://docs.new");
+        assert!(docs_full.has_trailing_clause);
+
+        let blender_comma =
+            early_launch(&final_ev("Open Blender, delete the cube"), None).unwrap();
+        assert_eq!(blender_comma.tool, "open_app");
+        assert_eq!(blender_comma.args["app"], "blender");
+        assert!(blender_comma.has_trailing_clause);
+
+        let file_url = early_launch(
+            &final_ev("Open file:///C:/Temp/Form.html and fill Full Name"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(file_url.tool, "open_url");
+        assert_eq!(file_url.args["url"], "file:///C:/Temp/Form.html");
+        assert!(file_url.has_trailing_clause);
+
+        assert!(early_launch(&partial("Open YouTube Music"), None).is_none());
+        assert!(early_launch(&partial("Open my account"), None).is_none());
+        assert!(early_launch(&partial("Don't open YouTube"), None).is_none());
+    }
+
+    #[test]
+    fn launch_only_exact_goals() {
+        assert!(launch("Uh again you open Youtube.").is_some());
+        assert_eq!(
+            launch("Uh, can you open Google Docs.").unwrap().1["url"],
+            "https://docs.new"
+        );
+        assert!(launch("open youtube and find music").is_none());
+        assert!(launch("do not open YouTube").is_none());
+        assert!(launch("open youtube.example").is_none());
+        assert!(playback("pause it", &UiSnapshot::default()).is_none());
+    }
+
+    #[test]
+    fn fast_paths_scroll_nav_and_youtube_video_queries() {
+        use plate::SteerEvent;
+        let final_ev = |text| SteerEvent::voice_final(text, 6);
+        let partial_ev = |text| SteerEvent::voice_partial(text, text, 4);
+
+        let sc = early_launch(&final_ev("Can you scroll down?"), None).unwrap();
+        assert_eq!(sc.tool, "scroll");
+        assert_eq!(sc.args["direction"], "down");
+        assert!(!sc.has_trailing_clause);
+
+        let sc_up = early_launch(&final_ev("Please scroll back up."), None).unwrap();
+        assert_eq!(sc_up.tool, "scroll");
+        assert_eq!(sc_up.args["direction"], "up");
+        assert_eq!(sc_up.args["amount"], 7);
+
+        let sc_lot = early_launch(&final_ev("Scroll back up a lot"), None).unwrap();
+        assert_eq!(sc_lot.args["amount"], 12);
+
+        let yt = early_launch(
+            &final_ev("Can you open sky dive's launch video on youtube?"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(yt.tool, "open_url");
+        assert_eq!(
+            yt.args["url"],
+            "https://www.youtube.com/results?search_query=sky+dive%27s+launch+video"
+        );
+        assert!(yt.has_trailing_clause);
+
+        let yt_put =
+            early_launch(&final_ev("Put a youtube video about rust async"), None)
+                .unwrap();
+        assert_eq!(yt_put.tool, "open_url");
+        assert_eq!(
+            yt_put.args["url"],
+            "https://www.youtube.com/results?search_query=rust+async"
+        );
+        assert!(yt_put.has_trailing_clause);
+
+        let yt_search =
+            early_launch(&final_ev("Search youtube for blender donut"), None).unwrap();
+        assert_eq!(yt_search.tool, "open_url");
+        assert!(!yt_search.has_trailing_clause);
+
+        // Partial "Search youtube for..." waits until utterance finishes so query isn't cut off
+        assert!(
+            early_launch(&partial_ev("Search youtube for blender"), None).is_none()
+        );
+
+        let back = early_launch(&final_ev("Go back"), None).unwrap();
+        assert_eq!(back.tool, "hotkey");
+        assert_eq!(back.args["keys"], "alt+left");
+
+        let browser_q =
+            early_launch(&final_ev("Can you open Krillian on my browser?"), None)
+                .unwrap();
+        assert_eq!(browser_q.tool, "open_url");
+        assert_eq!(browser_q.args["url"], "https://krillion.io/");
+        assert!(!browser_q.has_trailing_clause);
+
+        let browser_other =
+            early_launch(&final_ev("Can you open zombocom on my browser?"), None)
+                .unwrap();
+        assert_eq!(browser_other.tool, "open_url");
+        assert_eq!(
+            browser_other.args["url"],
+            "https://www.google.com/search?q=zombocom"
+        );
+
+        let excal = early_launch(&final_ev("Open excalidraw"), None).unwrap();
+        assert_eq!(excal.args["url"], "https://excalidraw.com/");
+
+        let bare = early_launch(&final_ev("Open krea.ai"), None).unwrap();
+        assert_eq!(bare.args["url"], "https://krea.ai");
+
+        let dl = early_launch(
+            &final_ev("Can you open my file explorer and go to downloads"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(dl.tool, "open_path");
+        assert_eq!(dl.args["path"], "Downloads");
+        assert!(!dl.has_trailing_clause);
+
+        let chess =
+            early_launch(&final_ev("Cool so can you go to chess.com"), None).unwrap();
+        assert_eq!(chess.args["url"], "https://www.chess.com/");
+
+        let li = early_launch(&final_ev("But can you open LinkedIn"), None).unwrap();
+        assert_eq!(li.args["url"], "https://www.linkedin.com/");
+
+        let g = early_launch(&final_ev("Search rust async on google"), None).unwrap();
+        assert_eq!(g.args["url"], "https://www.google.com/search?q=rust+async");
+
+        let br = early_launch(&final_ev("Ok, can you open my browser?"), None).unwrap();
+        assert_eq!(br.tool, "window_control");
+        assert_eq!(br.args["title"], "browser");
+
+        let kr =
+            early_launch(&final_ev("Can you open grillian in this."), None).unwrap();
+        assert_eq!(kr.tool, "open_url");
+        assert_eq!(kr.args["url"], "https://krillion.io/");
+    }
+
+    #[test]
+    fn disambiguates_go_back_history_vs_go_back_to_target_and_blocks_partial_alt_left()
+    {
+        use plate::SteerEvent;
+        let partial = |text| SteerEvent::voice_partial(text, text, 3);
+        let final_ev = |text| SteerEvent::voice_final(text, 5);
+
+        // CRITICAL: Mid-sentence partial "Now go back." MUST NOT fire alt+left!
+        assert!(early_launch(&partial("Now go back."), None).is_none());
+        assert!(early_launch(&partial("Go back"), None).is_none());
+        // Partial STT mishearing "Now go back to our screen" MUST NOT fire!
+        assert!(early_launch(&partial("Now go back to our"), None).is_none());
+        assert!(early_launch(&final_ev("Now go back to our screen"), None).is_none());
+
+        // Finalized pure "Now go back." or "Go back to the previous page" DOES use alt+left
+        let hist = early_launch(&final_ev("Now go back."), None).unwrap();
+        assert_eq!(hist.tool, "hotkey");
+        assert_eq!(hist.args["keys"], "alt+left");
+        let prev_pg =
+            early_launch(&final_ev("Go back to the previous page"), None).unwrap();
+        assert_eq!(prev_pg.tool, "hotkey");
+        assert_eq!(prev_pg.args["keys"], "alt+left");
+
+        // "Now go back to WhatsApp." MUST route to switch_tab (never alt+left, never blind duplicate open_url!)
+        let wa = early_launch(&final_ev("Now go back to WhatsApp."), None).unwrap();
+        assert_eq!(wa.tool, "switch_tab");
+        assert_eq!(wa.args["target"], "whatsapp");
+        assert_eq!(wa.args["fallback_url"], "https://web.whatsapp.com/");
+        assert!(!wa.has_trailing_clause);
+
+        // Multi-clause "Go back to WhatsApp and message Saim" switches tab immediately and continues!
+        let wa_multi =
+            early_launch(&final_ev("Go back to WhatsApp and message Saim"), None)
+                .unwrap();
+        assert_eq!(wa_multi.tool, "switch_tab");
+        assert_eq!(wa_multi.args["target"], "whatsapp");
+        assert!(wa_multi.has_trailing_clause);
+
+        // Returning to desktop app or browser works too, and NEVER targets Anya itself!
+        let paint = early_launch(&final_ev("Switch back to Paint"), None).unwrap();
+        assert_eq!(paint.tool, "switch_tab");
+        assert_eq!(paint.args["fallback_app"], "paint");
+        let br = early_launch(&final_ev("Go back to my browser"), None).unwrap();
+        assert_eq!(br.tool, "window_control");
+        assert_eq!(br.args["title"], "browser");
+        assert!(early_launch(&final_ev("Go back to Anya"), None).is_none());
+
+        // Demo-grade generalized mid-sentence launches:
+        let lofi = early_launch(&final_ev("Open lofi music in YouTube"), None).unwrap();
+        assert_eq!(lofi.tool, "open_url");
+        assert_eq!(
+            lofi.args["url"],
+            "https://www.youtube.com/results?search_query=lofi+music"
+        );
+        assert!(lofi.has_trailing_clause);
+
+        let bl = early_launch(&final_ev("Now make it in Blender"), None).unwrap();
+        assert_eq!(bl.tool, "open_app");
+        assert_eq!(bl.args["app"], "blender");
+        assert!(bl.has_trailing_clause);
+
+        let kr_play = early_launch(
+            &final_ev("Play Krillion for me and guess the hardest things"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(kr_play.tool, "switch_tab");
+        assert_eq!(kr_play.args["target"], "krillion");
+        assert!(kr_play.has_trailing_clause);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_launch_tests {
+    use super::*;
+    #[test]
+    fn installed_whatsapp_uses_desktop_unless_browser_requested() {
+        let apps = AppCatalog::new_indexed();
+        if !std::path::Path::new("/Applications/WhatsApp.app").exists() {
+            return;
+        }
+        let (tool, args) = launch_with_catalog("open whatsapp", Some(&apps)).unwrap();
+        assert_eq!(tool, "open_app");
+        assert_eq!(args["app"], "WhatsApp");
+        assert_eq!(
+            launch_with_catalog("open whatsapp in my browser", Some(&apps))
+                .unwrap()
+                .0,
+            "open_url"
+        );
+    }
+}
