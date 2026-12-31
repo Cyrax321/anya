@@ -1,0 +1,21 @@
+#!/bin/zsh
+set -eu
+cd "${0:A:h:h}"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+clang -fobjc-arc -framework AppKit tools/render-icons.m -o "$work/render"
+mkdir "$work/anya.iconset"
+for n in 16 32 128 256 512; do
+    "$work/render" $n icon "$work/anya.iconset/icon_${n}x${n}.png"
+    "$work/render" $((n*2)) icon "$work/anya.iconset/icon_${n}x${n}@2x.png"
+done
+iconutil -c icns "$work/anya.iconset" -o artwork/anya.icns
+cp "$work/anya.iconset/icon_256x256.png" artwork/anya.png
+"$work/render" 64 tray artwork/tray-template.png
+"$work/render" 192 portrait artwork/anya-avatar.png
+python3 - <<'PY'
+from pathlib import Path
+import struct
+png=Path('artwork/anya.png').read_bytes()
+Path('artwork/anya.ico').write_bytes(struct.pack('<HHHBBBBHHII',0,1,1,0,0,0,0,1,32,len(png),22)+png)
+PY
