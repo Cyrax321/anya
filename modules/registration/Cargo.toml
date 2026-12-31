@@ -1,0 +1,42 @@
+[package]
+build = "imprint.rs"
+name = "anya-registration"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "anya"
+path = "src/entrypoint.rs"
+[dependencies]
+anyhow.workspace = true
+arboard.workspace = true
+press.workspace = true
+plate.workspace = true
+platen.workspace = true
+fountain.workspace = true
+ink.workspace = true
+chrono.workspace = true
+clap.workspace = true
+fontdue.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tiny-skia.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+reqwest.workspace = true
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
+rune-theme-opencode.workspace = true
+semver = "1"
+sha2 = "0.10"
+zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+winresource = "0.1"
+cc = "1"
