@@ -3,3 +3,8 @@ Copyright (c) 2026 Cyrax321
 
 This software is licensed under the GNU Affero General Public License,
 version 3 only (AGPL-3.0-only). See LICENSE for the full terms.
+Anya is provided without warranty.
+
+The font, speech models, local model and bundled tools have separate
+terms. See artwork/type, voice/licenses and local in the source tree,
+or Type, Voice/licenses and Local in the app's Contents/Resources.
