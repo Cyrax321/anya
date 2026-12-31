@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = [
+    "modules/plate",
+    "modules/platen",
+    "modules/fountain",
+    "modules/ink",
+    "modules/press",
+    "modules/registration",
+    "modules/forme",
+]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
