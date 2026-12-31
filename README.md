@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/media/anya.png" width="100%" alt="Anya - Desktop assistant for Mac. Anya hugs a little white bunny." />
+  <img src="docs/media/anya.png" width="100%" alt="Anya - Real-time macOS computer-use agent written in Rust. Anya hugs a little white bunny." />
 </p>
 
 <p align="center">
-  <strong>Tell Anya what you want done. Watch her do it on your Mac.</strong><br />
+  <strong>Real-time macOS computer-use agent. Speak or type what you want done, and watch Anya operate your Mac.</strong><br />
   Written in Rust · Apple Silicon · macOS 26+ · Preview 0.2.0 · By <a href="https://github.com/Cyrax321">Cyrax321</a>
 </p>
 
@@ -16,11 +16,11 @@
 
 ## Why use ChatGPT Skydive when Anya exists?
 
-Anya is written in Rust as a native desktop assistant for Mac. Everything ChatGPT Skydive can do, Anya can do, and you can still talk to her with Wi-Fi off. She sits beside your work, opens apps, reads windows, clicks controls and types for you. You can follow her cursor from one window to the next.
+Anya is an open-source, Rust-native computer-use agent for macOS. Everything ChatGPT Skydive does, Anya does too, with no Pro subscription or cloud lock-in.
 
-**Keep it on your Mac.** After setup, Whisper listens, Qwen plans and Kokoro speaks. Local mode uses no cloud credits and never switches to a cloud model on its own.
-
-**Bring your own model.** Switch to ChatGPT through Codex or connect another provider. Speech processing stays local. Online models may receive transcripts, screen text and screenshots, and provider charges may apply.
+- **Real-time desktop control.** Anya sees your screen via Screen Recording, Accessibility, and Apple Vision OCR, glides her own cursor across windows, opens apps, clicks controls, and types for you.
+- **Interactive and interruptible.** Watch every step live, jump in with your mouse or keyboard at any time (Anya pauses automatically for physical input), or speak to redirect or stop her.
+- **100% offline or bring your own model.** After setup, Whisper listens, Qwen plans, and Kokoro speaks locally with no cloud credits. Or switch to ChatGPT via Codex, Claude, Gemini, Ollama, LM Studio, or any OpenAI-compatible endpoint. Speech stays local; online models only receive screen/text context when selected.
 
 ## From a sketch to a bouncing bunny
 
@@ -77,3 +77,16 @@ Double-click Anya, type **“Open Calculator, clear it and multiply 21 by 2”**
 
 **Stop stays in effect after a restart.** Click Play to listen again. Turn on Reduce Motion in macOS to disable cursor glides and character animation.
 
+## Build
+
+Install the Xcode Command Line Tools, Rust 1.101.0, Python 3 and uv. Run these commands from the repository root.
+
+```sh
+./tools/fetch-speech-model
+./tools/build-mac
+./tools/package-dmg
+```
+
+The scripts verify the speech weights, build `dist/Anya.app` and create a DMG with a source archive and a separate SHA-256 checksum in `dist/`. Your installed copy stays in place.
+
+[AGPL-3.0-only](LICENSE) · [Notices](NOTICE)
