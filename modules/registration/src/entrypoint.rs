@@ -385,3 +385,391 @@ async fn run_cli_task(
         cfg.provider = p;
     }
     if let Some(m) = model {
+        cfg.model = m;
+    }
+    if let Some(e) = effort.and_then(|s| ReasoningEffort::from_str_loose(&s)) {
+        cfg.reasoning_effort = e;
+    }
+    if no_cursor {
+        cfg.animate_cursor = false;
+    }
+
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let uia = UiaEngine::start()?;
+    let apps = AppCatalog::new_indexed();
+    let cursor = if cfg.animate_cursor {
+        CursorAnimator::start(hub.clone(), cfg.human_override_enabled).ok()
+    } else {
+        None
+    };
+    let providers = ProviderEngine::new();
+    let executor = ToolExecutor::new(uia.clone(), cursor, apps);
+    let harness =
+        AgentHarness::new(providers.clone(), executor, traces.clone(), hub.clone());
+
+    let watcher = UiaEventWatcher::start(
+        uia,
+        hub.clone(),
+        cfg.dom_debounce_ms,
+        tokio::runtime::Handle::current(),
+    )
+    .ok();
+    if let Some(ref w) = watcher {
+        w.set_task_active(true);
+    }
+
+    let mut events = hub.subscribe();
+    let initial_event = if let Some(extra_steer) = steer_after {
+        let hub_s = hub.clone();
+        let initial_goal = goal.clone();
+        let session = 1u64;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(steer_delay_ms)).await;
+            let full = if extra_steer
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with(&initial_goal.trim().to_ascii_lowercase())
+            {
+                extra_steer.trim().to_string()
+            } else {
+                format!("{} {}", initial_goal.trim(), extra_steer.trim())
+            };
+            let words = full.split_whitespace().count();
+            println!(
+                ">>> [SIMULATED 3-WORD MID-FLIGHT STEER @ {}ms]: \"{}\"",
+                steer_delay_ms, full
+            );
+            hub_s.send(
+                SteerEvent::voice_final(full, words)
+                    .in_session(session)
+                    .in_utterance(1),
+            );
+        });
+        let wc = goal.split_whitespace().count();
+        SteerEvent::voice_partial(&goal, &goal, wc)
+            .in_session(1)
+            .in_utterance(1)
+    } else {
+        let wc = goal.split_whitespace().count();
+        SteerEvent::text_final(&goal, wc)
+    };
+
+    println!(
+        "=== Anya Run ===\nProvider: {} | Model: {} ({})\nGoal: {}\n",
+        cfg.provider.display_name(),
+        cfg.model,
+        cfg.reasoning_effort.label(),
+        goal
+    );
+
+    let outcome = harness
+        .run_with_events(initial_event, cfg, None, None, &mut events)
+        .await?;
+    if let Some(ref w) = watcher {
+        w.set_task_active(false);
+    }
+
+    if let Some(run) = traces.get_run(&outcome.run_id) {
+        let md = run.to_markdown();
+        println!("{}", md);
+        if let Some(path) = trace_out {
+            std::fs::write(&path, &md)?;
+            println!("Saved trace to {}", path);
+        }
+    }
+
+    providers.shutdown_all().await;
+    anyhow::ensure!(outcome.success, "{}", outcome.summary);
+    Ok(())
+}
+
+async fn run_uia_dump(max_nodes: usize) -> Result<()> {
+    let uia = UiaEngine::start()?;
+    let snap = uia.snapshot_foreground(max_nodes).await?;
+    let compact = snap.to_compact_prompt(max_nodes);
+    let est_tokens = (compact.len() as f32 / 4.0).ceil() as usize;
+    println!("{}", compact);
+    println!(
+        "--- Summary: {} chars (~{} tokens), {} nodes, captured in {}ms ---",
+        compact.len(),
+        est_tokens,
+        snap.nodes.len(),
+        snap.captured_ms
+    );
+    Ok(())
+}
+
+async fn run_providers_probe(discover: bool) -> Result<()> {
+    println!(
+        "Probing BYOS subscription CLIs (live_discover={})...",
+        discover
+    );
+    let list = probe_all_providers(discover).await;
+    for p in list {
+        println!(
+            "- {:22} | installed={:<5} | signed_in={:?} | protocol={:<18} | models={:<2} ({}) | {}",
+            p.label,
+            p.installed,
+            p.signed_in,
+            p.protocol,
+            p.models.len(),
+            p.source,
+            p.executable_path.as_deref().unwrap_or(&p.login_command)
+        );
+        if discover && p.installed {
+            let preview: Vec<&str> =
+                p.models.iter().take(6).map(|m| m.id.as_str()).collect();
+            println!("    sample models: {}", preview.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn run_test_stt(
+    wav_path: Option<String>,
+    model_override: Option<String>,
+) -> Result<()> {
+    let mut cfg = AppConfig::load();
+    if let Some(m) = model_override {
+        cfg.voice.stt_model_path = m;
+    }
+    println!("Loading transcribe.dll: {}", cfg.voice.transcribe_dll_path);
+    println!("Loading STT model:      {}", cfg.voice.stt_model_path);
+    let started = std::time::Instant::now();
+    let mut eng = TranscribeEngine::load(
+        Path::new(&cfg.voice.transcribe_dll_path),
+        Path::new(&cfg.voice.stt_model_path),
+        cfg.voice.n_threads,
+        cfg.voice.use_vulkan,
+    )?;
+    println!(
+        "Loaded {} (transcribe.cpp {}) in {}ms! ABI verified OK.",
+        eng.model_label(),
+        eng.version(),
+        started.elapsed().as_millis()
+    );
+
+    if let Some(path) = wav_path {
+        let (samples_16k, orig_rate, channels) = load_pcm16_wav_resampled(&path)?;
+        println!(
+            "Streaming WAV '{}' ({}Hz {}ch -> {} samples @ 16kHz, {:.2}s) in 32ms (512-sample) chunks...",
+            path,
+            orig_rate,
+            channels,
+            samples_16k.len(),
+            samples_16k.len() as f32 / 16000.0
+        );
+        let mut steerer = ink::IncrementalWordSteerer::new(cfg.voice.steer_word_stride);
+        let mut vad = ink::VadEngine::load_or_fallback(
+            Path::new(&cfg.voice.vad_model_path),
+            cfg.voice.vad_silence_ms,
+            32,
+        );
+        println!("VAD engine: {}", vad.label());
+        let mut stream_started = false;
+        let mut pre_speech: std::collections::VecDeque<Vec<f32>> =
+            std::collections::VecDeque::new();
+        let t0 = std::time::Instant::now();
+        let mut last = String::new();
+        for (idx, chunk) in samples_16k.chunks(512).enumerate() {
+            if chunk.len() < 512 {
+                break;
+            }
+            let (voiced, _rms, prob, ended) = vad.process(chunk);
+            if !stream_started {
+                if voiced {
+                    println!(
+                        "  [@{:>4}ms audio] Silero VAD onset (prob={:.3})",
+                        (idx + 1) * 32,
+                        prob
+                    );
+                    eng.begin_stream()?;
+                    stream_started = true;
+                    let mut lead = Vec::new();
+                    while let Some(f) = pre_speech.pop_front() {
+                        lead.extend_from_slice(&f);
+                    }
+                    if !lead.is_empty() {
+                        let _ = eng.feed_voiced(&lead, true);
+                    }
+                } else {
+                    if pre_speech.len() >= 12 {
+                        pre_speech.pop_front();
+                    }
+                    pre_speech.push_back(chunk.to_vec());
+                    continue;
+                }
+            }
+            let text = eng.feed_voiced(chunk, voiced)?;
+            if !text.is_empty() && text != last {
+                let audio_ms = (idx + 1) * 32;
+                println!("  [@{:>4}ms audio] partial: \"{}\"", audio_ms, text);
+                while let ink::SteerDecision::EmitPartial {
+                    full,
+                    delta,
+                    word_count,
+                    is_initial,
+                } = steerer.on_partial(&text, false)
+                {
+                    println!(
+                        "  >>> [3-WORD STEER {} | {} words]: full=\"{}\" | new=\"{}\"",
+                        if is_initial { "START" } else { "UPDATE" },
+                        word_count,
+                        full,
+                        delta
+                    );
+                }
+                last = text;
+            }
+            if ended {
+                println!(
+                    "  [@{:>4}ms audio] Silero VAD end-of-speech!",
+                    (idx + 1) * 32
+                );
+                break;
+            }
+        }
+        let final_txt = if stream_started {
+            eng.finalize()?
+        } else {
+            String::new()
+        };
+        let chosen = if final_txt.trim().is_empty() {
+            last
+        } else {
+            final_txt
+        };
+        let dec = steerer.on_final(&chosen);
+        println!(
+            "Finalized in {}ms wall-clock | FINAL: \"{}\" | STEER: {:?}",
+            t0.elapsed().as_millis(),
+            chosen,
+            dec
+        );
+        return Ok(());
+    }
+
+    eng.begin_stream()?;
+    let silence = vec![0.0f32; 1600]; // 100ms @ 16kHz
+    let t1 = std::time::Instant::now();
+    let partial = eng.feed(&silence)?;
+    let feed_ms = t1.elapsed().as_millis();
+    let final_txt = eng.finalize()?;
+    println!(
+        "Streaming feed(100ms PCM) succeeded in {}ms | partial={:?} | final={:?}",
+        feed_ms, partial, final_txt
+    );
+    Ok(())
+}
+
+/// Minimal RIFF/WAVE PCM16 loader piped through our exact `Resampler16k` (simulating 10ms WASAPI callbacks).
+fn load_pcm16_wav_resampled(path: &str) -> Result<(Vec<f32>, u32, usize)> {
+    let data = std::fs::read(path)?;
+    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        anyhow::bail!("not a valid RIFF/WAVE file: {}", path);
+    }
+    let mut pos = 12usize;
+    let mut sample_rate = 16000u32;
+    let mut channels = 1usize;
+    let mut bits_per_sample = 16u16;
+    let mut pcm_bytes: &[u8] = &[];
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into()?) as usize;
+        pos += 8;
+        if pos + size > data.len() {
+            break;
+        }
+        if id == b"fmt " && size >= 16 {
+            channels = u16::from_le_bytes(data[pos + 2..pos + 4].try_into()?) as usize;
+            sample_rate = u32::from_le_bytes(data[pos + 4..pos + 8].try_into()?);
+            bits_per_sample = u16::from_le_bytes(data[pos + 14..pos + 16].try_into()?);
+        } else if id == b"data" {
+            pcm_bytes = &data[pos..pos + size];
+            break;
+        }
+        pos += size + (size % 2);
+    }
+    if bits_per_sample != 16 || pcm_bytes.is_empty() {
+        anyhow::bail!("expected 16-bit PCM WAV (got {} bits)", bits_per_sample);
+    }
+    let floats: Vec<f32> = pcm_bytes
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    let mut resampler = ink::Resampler16k::new(sample_rate, channels);
+    let callback_elems = ((sample_rate as usize / 100) * channels).max(channels);
+    let mut out = Vec::new();
+    for chunk in floats.chunks(callback_elems) {
+        out.extend(resampler.push_interleaved(chunk));
+    }
+    Ok((out, sample_rate, channels))
+}
+
+#[cfg(windows)]
+async fn run_test_suite(mode: String, model: Option<String>) -> Result<()> {
+    let mut cfg = AppConfig::load();
+    if let Some(m) = model {
+        cfg.model = m;
+    }
+    let hub = SteeringHub::new();
+    let traces = TraceStore::new();
+    let uia = UiaEngine::start()?;
+    let apps = AppCatalog::new_indexed();
+    let cursor = CursorAnimator::start(hub.clone(), false).ok();
+    let providers = ProviderEngine::new();
+    let executor = ToolExecutor::new(uia, cursor, apps);
+    let harness = AgentHarness::new(providers.clone(), executor, traces, hub);
+
+    let mut results = Vec::new();
+    if matches!(mode.as_str(), "native" | "sandbox" | "all") {
+        results.extend(run_sandbox_deterministic_tests(&harness, &cfg).await);
+    }
+    if mode == "sandbox" || mode == "all" {
+        results.push(
+            run_test_case(
+                &harness,
+                &cfg,
+                "Sandbox Agent End-to-End",
+                "In the Anya Sandbox Target window, type 'Anya' into the edit box, click Submit Query, toggle Enable Turbo, and click Increment Counter, then call done.",
+                TestMode::Sandbox,
+            )
+            .await,
+        );
+    }
+    if mode == "live" || mode == "all" {
+        results.push(
+            run_test_case(
+                &harness,
+                &cfg,
+                "Live Calculator 12 + 34",
+                "Open Calculator and compute 12 + 34, then report the result.",
+                TestMode::Live,
+            )
+            .await,
+        );
+    }
+
+    println!("\n=== Anya Test Suite Report ({}) ===", cfg.model);
+    let mut all_ok = true;
+    for r in &results {
+        if !r.passed {
+            all_ok = false;
+        }
+        println!(
+            "[{}] {} | {:?} | {} steps | {} ms | {}",
+            if r.passed { "PASS" } else { "FAIL" },
+            r.name,
+            r.mode,
+            r.steps,
+            r.duration_ms,
+            r.details
+        );
+    }
+    providers.shutdown_all().await;
+    if !all_ok {
+        anyhow::bail!("One or more test suite cases failed");
+    }
+    Ok(())
+}
