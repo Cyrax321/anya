@@ -1,0 +1,54 @@
+#!/bin/zsh
+# Make a release image from the exact bundle already built and tested.
+set -eu
+root="${0:A:h:h}"
+cd "$root/dist"
+app="$PWD/Anya.app"
+[[ -d "$app" ]] || { print -u2 'Run ./tools/build-mac first.'; exit 1; }
+codesign --verify --strict "$app"
+version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
+arch=$(lipo -archs "$app/Contents/MacOS/anya")
+[[ "$arch" == arm64 ]] || { print -u2 "Expected arm64, found $arch"; exit 1; }
+name="Anya-$version-macOS-arm64.dmg"
+temp=$(mktemp -d "$PWD/.dmg.XXXXXX")
+mounted=0
+cleanup() {
+    if (( mounted )); then
+        hdiutil detach "$temp/mount" -quiet || return 1
+    fi
+    rm -rf "$temp"
+}
+trap cleanup EXIT
+mkdir "$temp/payload" "$temp/mount"
+cp -cR "$app" "$temp/payload/Anya.app"
+ln -s /Applications "$temp/payload/Applications"
+for notice in LICENSE NOTICE LICENSES/MIT.txt; do
+    cmp "$root/$notice" "$app/Contents/Resources/$notice"
+done
+# Include the working sources, even before a release commit. Exclude local
+# settings, build caches, private logs and Git metadata.
+source_name="Anya-$version-source.tar.gz"
+(
+    cd "$root"
+    COPYFILE_DISABLE=1 tar -czf "$temp/payload/$source_name" \
+        --exclude='.*' --exclude='__pycache__' --exclude='*.pyc' \
+        Cargo.toml Cargo.lock rust-toolchain.toml rustfmt.toml LICENSE LICENSES NOTICE \
+        README.md CONTRIBUTING.md DEVELOPMENT.md HISTORY.md VOICE-MODELS.md \
+        artwork docs local modules native packaging tools voice \
+        verification/{final-package-task.md,local-model-benchmark.json,voice-update.md}
+)
+hdiutil create -quiet -fs HFS+ -format UDZO -volname "Anya" -srcfolder "$temp/payload" "$temp/$name"
+hdiutil verify -quiet "$temp/$name"
+hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$temp/mount" "$temp/$name"
+mounted=1
+codesign --verify --strict "$temp/mount/Anya.app"
+diff -qr "$app" "$temp/mount/Anya.app"
+cmp "$temp/payload/$source_name" "$temp/mount/$source_name"
+tar -tzf "$temp/mount/$source_name" >/dev/null
+[[ "$(readlink "$temp/mount/Applications")" == /Applications ]]
+hdiutil detach -quiet "$temp/mount"
+mounted=0
+(cd "$temp" && shasum -a 256 "$name" > "$name.sha256")
+mv "$temp/$name" "$temp/$name.sha256" .
+shasum -a 256 -c "$name.sha256"
+print "$PWD/$name"
